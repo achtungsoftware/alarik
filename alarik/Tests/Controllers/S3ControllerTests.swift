@@ -4275,4 +4275,84 @@ struct S3ControllerTests {
             #expect(stored.meta.replicationStatus == "REPLICA")
         }
     }
+
+    @Test("UploadPartCopy stores a checksum for a checksum-pinned multipart upload")
+    func testUploadPartCopyChecksum() async throws {
+        let bucketName = "test-upload-part-copy-checksum"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            let source = "copy me"
+            try await putObject(
+                app, bucketName: bucketName, key: "source.txt", content: source)
+
+            let createSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/dest.txt", query: "uploads",
+                additionalHeaders: [
+                    "x-amz-checksum-algorithm": "SHA256",
+                    "x-amz-checksum-type": "COMPOSITE",
+                ])
+            var uploadId = ""
+            try await app.test(
+                .POST, "/\(bucketName)/dest.txt?uploads",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: createSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    let body = res.body.string
+                    if let range = body.range(of: "<UploadId>"),
+                        let endRange = body[range.upperBound...].range(of: "</UploadId>")
+                    {
+                        uploadId = String(body[range.upperBound..<endRange.lowerBound])
+                    }
+                })
+
+            let expectedChecksum = Data(
+                SHA256.hash(data: Data(source.utf8))).base64EncodedString()
+            var etag = ""
+            let copySigned = signedHeaders(
+                for: .PUT, path: "/\(bucketName)/dest.txt",
+                query: "partNumber=1&uploadId=\(uploadId)",
+                additionalHeaders: ["x-amz-copy-source": "/\(bucketName)/source.txt"])
+            try await app.test(
+                .PUT, "/\(bucketName)/dest.txt?partNumber=1&uploadId=\(uploadId)",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: copySigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(
+                        res.body.string.contains(
+                            "<ChecksumSHA256>\(expectedChecksum)</ChecksumSHA256>"))
+                    let body = res.body.string
+                    if let range = body.range(of: "<ETag>"),
+                        let endRange = body[range.upperBound...].range(of: "</ETag>")
+                    {
+                        etag = String(body[range.upperBound..<endRange.lowerBound])
+                    }
+                })
+
+            let completeBody = Data(
+                """
+                <CompleteMultipartUpload>
+                    <Part><PartNumber>1</PartNumber><ETag>\(etag)</ETag></Part>
+                </CompleteMultipartUpload>
+                """.utf8)
+            let completeSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/dest.txt", query: "uploadId=\(uploadId)",
+                body: completeBody)
+            try await app.test(
+                .POST, "/\(bucketName)/dest.txt?uploadId=\(uploadId)",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: completeSigned)
+                    req.body = ByteBuffer(data: completeBody)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.body.string.contains("<ChecksumSHA256>"))
+                    #expect(
+                        res.body.string.contains("<ChecksumType>COMPOSITE</ChecksumType>"))
+                })
+        }
+    }
 }

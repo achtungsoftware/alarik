@@ -2790,22 +2790,30 @@ struct S3Controller: RouteCollection {
             copySize = sourcePayloadSize
         }
 
-        let etag = try await S3Service.offloadBlockingIO(req) {
+        let (etag, partChecksum) = try await S3Service.offloadBlockingIO(req) {
             try MultipartFileHandler.writePartFromFile(
                 bucketName: destinationBucket,
                 uploadId: uploadId,
                 partNumber: partNumber,
                 sourcePath: sourcePath,
                 sourceOffset: copyOffset,
-                sourceSize: copySize
+                sourceSize: copySize,
+                checksumAlgorithm: MultipartFileHandler.uploadChecksumAlgorithm(
+                    bucketName: destinationBucket, uploadId: uploadId)
             )
+        }
+
+        var copyChecksumXML = ""
+        if let partChecksum {
+            let tag = "Checksum\(partChecksum.algorithm.uppercased())"
+            copyChecksumXML = "\n    <\(tag)>\(partChecksum.value)</\(tag)>"
         }
 
         let xml = """
             <?xml version="1.0" encoding="UTF-8"?>
             <CopyPartResult>
                 <LastModified>\(sourceMeta.updatedAt.iso8601String)</LastModified>
-                <ETag>"\(etag)"</ETag>
+                <ETag>"\(etag)"</ETag>\(copyChecksumXML)
             </CopyPartResult>
             """
 
