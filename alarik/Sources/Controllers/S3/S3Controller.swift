@@ -61,6 +61,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         let query = req.url.query ?? ""
         let queryNames = S3Service.queryParameterNames(from: query)
 
@@ -175,6 +177,9 @@ struct S3Controller: RouteCollection {
         let bucketName = try S3Service.extractBucketName(from: req)
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
         let response = S3Service.buildStandardResponse(status: .ok, requestId: req.id)
         // S3 always reports the bucket's region via this header on HeadBucket, regardless
@@ -472,6 +477,8 @@ struct S3Controller: RouteCollection {
                 message: "The specified bucket is not valid.", requestId: req.id
             )
         }
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
 
         // Authenticate BEFORE the existence check - answering 409 to unsigned requests
         // would let anyone enumerate bucket names without credentials
@@ -811,6 +818,8 @@ struct S3Controller: RouteCollection {
         if bucket.userId != key.userId {
             throw S3Error(status: .forbidden, code: "AccessDenied", message: "Access Denied")
         }
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
 
         let notEmpty: Bool
         do {
@@ -2195,6 +2204,9 @@ struct S3Controller: RouteCollection {
 
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
         if S3Service.queryParameterNames(from: query).contains("delete") {

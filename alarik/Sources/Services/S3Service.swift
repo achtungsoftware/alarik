@@ -791,6 +791,33 @@ struct S3Service {
             || names.contains("replication")
     }
 
+    /// Bucket and object subresources this API does not implement. A request that names one
+    /// must be declined before its handler reaches the base operation: `DELETE /bucket?website`
+    /// once deleted the bucket, and `PUT /key?retention` overwrote the object with the
+    /// retention XML. Explicit rather than "reject every unknown query parameter", because
+    /// ordinary object requests carry versionId/partNumber/prefix/response-* parameters.
+    static let unsupportedSubresources: Set<String> = [
+        "acl", "accelerate", "analytics", "encryption", "intelligent-tiering", "inventory",
+        "logging", "metrics", "object-lock", "ownershipcontrols", "policystatus",
+        "requestpayment", "website",
+    ]
+
+    /// Declines a request naming an unsupported subresource with `501 NotImplemented`.
+    /// Authenticates first, so the answer can't be used to probe a bucket without credentials -
+    /// the same order as the existing `?notification` and `?replication` declines.
+    static func rejectUnsupportedSubresource(req: Request, bucketName: String) async throws {
+        guard
+            let name = queryParameterNames(from: req.url.query ?? "").first(where: {
+                unsupportedSubresources.contains($0)
+            })
+        else { return }
+        _ = try await authenticateWithCache(req: req, bucketName: bucketName)
+        throw S3Error(
+            status: .notImplemented, code: "NotImplemented",
+            message: "The '?\(name)' subresource is not supported by this server.",
+            requestId: req.id)
+    }
+
     static func handleSubresourceQuery(query: String, req: Request, bucket: Bucket?) async throws
         -> Response?
     {
