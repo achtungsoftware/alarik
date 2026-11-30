@@ -4353,4 +4353,95 @@ struct S3ControllerTests {
                 })
         }
     }
+
+    @Test("unsupported object PUT subresource leaves the object unchanged")
+    func testUnsupportedObjectPutSubresourceKeepsPayload() async throws {
+        let bucketName = "unsupported-object-put"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            let retention = Data(
+                "<Retention><Mode>COMPLIANCE</Mode></Retention>".utf8)
+            let signed = signedHeaders(
+                for: .PUT, path: "/\(bucketName)/backup.vbk", query: "retention",
+                body: retention)
+            try await app.test(
+                .PUT, "/\(bucketName)/backup.vbk?retention",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                    req.body = ByteBuffer(data: retention)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .notImplemented)
+                })
+
+            let getSigned = signedHeaders(
+                for: .GET, path: "/\(bucketName)/backup.vbk")
+            try await app.test(
+                .GET, "/\(bucketName)/backup.vbk",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: getSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.body.string == "original")
+                })
+        }
+    }
+
+    @Test("unsupported object GET subresource is declined instead of returning the payload")
+    func testUnsupportedObjectGetSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-object-get"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            let signed = signedHeaders(
+                for: .GET, path: "/\(bucketName)/backup.vbk", query: "acl")
+            try await app.test(
+                .GET, "/\(bucketName)/backup.vbk?acl",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .notImplemented)
+                    #expect(!res.body.string.contains("original"))
+                })
+        }
+    }
+
+    @Test("unsupported object DELETE subresource is declined and does not delete the object")
+    func testUnsupportedObjectDeleteSubresourceKeepsObject() async throws {
+        let bucketName = "unsupported-object-delete"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            let signed = signedHeaders(
+                for: .DELETE, path: "/\(bucketName)/backup.vbk", query: "retention")
+            try await app.test(
+                .DELETE, "/\(bucketName)/backup.vbk?retention",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .notImplemented)
+                })
+
+            let headSigned = signedHeaders(
+                for: .HEAD, path: "/\(bucketName)/backup.vbk")
+            try await app.test(
+                .HEAD, "/\(bucketName)/backup.vbk",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: headSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                })
+        }
+    }
 }
