@@ -343,6 +343,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         // Check for versionId query parameter
         let versionId = req.query[String.self, at: "versionId"]
 
@@ -890,6 +892,8 @@ struct S3Controller: RouteCollection {
         // ownership map answered "no bucket" with a 403, which sent clients chasing credentials.
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
 
         let authInfo = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
@@ -1818,6 +1822,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         // ListParts (GET with uploadId) always requires strict auth - it isn't in the
         // public-access whitelist, so it's checked before any anonymous-access decision.
         if let uploadId = req.query[String.self, at: "uploadId"] {
@@ -2089,6 +2095,9 @@ struct S3Controller: RouteCollection {
 
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
         // AbortMultipartUpload must pin to the exact node coordinating this upload's Create,
@@ -2389,6 +2398,9 @@ struct S3Controller: RouteCollection {
 
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
+
+        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
         // Cluster routing: this whole handler is multipart create/complete, so every request

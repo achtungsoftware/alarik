@@ -798,8 +798,8 @@ struct S3Service {
     /// ordinary object requests carry versionId/partNumber/prefix/response-* parameters.
     static let unsupportedSubresources: Set<String> = [
         "acl", "accelerate", "analytics", "encryption", "intelligent-tiering", "inventory",
-        "logging", "metrics", "object-lock", "ownershipcontrols", "policystatus",
-        "requestpayment", "website",
+        "legal-hold", "logging", "metrics", "object-lock", "ownershipcontrols", "policystatus",
+        "requestpayment", "retention", "torrent", "website",
     ]
 
     /// Declines a request naming an unsupported subresource with `501 NotImplemented`.
