@@ -2471,6 +2471,12 @@ struct S3Controller: RouteCollection {
         if let checksumAlgorithm {
             response.headers.replaceOrAdd(
                 name: "x-amz-checksum-algorithm", value: checksumAlgorithm.uppercased())
+            response.headers.replaceOrAdd(
+                name: "x-amz-checksum-type",
+                value: ObjectChecksum.multipartChecksumType(
+                    algorithm: checksumAlgorithm,
+                    requested: checksumType.flatMap(ObjectChecksum.ChecksumType.init)
+                ).rawValue)
         }
         return response
     }
