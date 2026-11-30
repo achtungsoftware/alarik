@@ -398,8 +398,11 @@ struct S3Controller: RouteCollection {
         let userId = key.userId
 
         let buckets = await Bucket.all(app: req.application).filter { $0.userId == userId }
+        let user = try? await User.find(app: req.application, id: userId)
 
-        let xmlData: Data = try ListAllMyBucketsResultDTO.s3XMLContainer(buckets)
+        let xmlData: Data = try ListAllMyBucketsResultDTO.s3XMLContainer(
+            buckets,
+            owner: .init(id: userId.uuidString, displayName: user?.username ?? ""))
         return S3Service.buildXMLResponse(data: xmlData)
     }
 

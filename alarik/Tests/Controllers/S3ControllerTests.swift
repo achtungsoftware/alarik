@@ -4315,4 +4315,24 @@ struct S3ControllerTests {
                 })
         }
     }
+
+    @Test("ListBuckets reports the authenticated user as owner")
+    func testListBucketsOwner() async throws {
+        let bucketName = "test-list-buckets-owner"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            let signed = signedHeaders(for: .GET, path: "/")
+            try await app.test(
+                .GET, "/",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.body.string.contains("<DisplayName>alarik</DisplayName>"))
+                    #expect(!res.body.string.contains("vapor-user"))
+                })
+        }
+    }
 }
