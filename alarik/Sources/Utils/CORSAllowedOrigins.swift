@@ -57,9 +57,11 @@ enum CORSAllowedOrigins {
             return false
         }
         // Browsers leave the default port out of `Origin`, so `https://host:443` never matches.
-        if let port = components.port, port == (scheme == "https" ? 443 : 80) {
+guard let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return false
         }
+        if let port = components.port, port == (scheme == "https" ? 443 : 80) {
+            return false
         return components.path.isEmpty && components.query == nil && components.fragment == nil
             && components.user == nil && components.password == nil
     }
