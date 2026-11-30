@@ -4275,4 +4275,82 @@ struct S3ControllerTests {
             #expect(stored.meta.replicationStatus == "REPLICA")
         }
     }
+
+    @Test("unsupported bucket DELETE subresource is declined and does not delete the bucket")
+    func testUnsupportedBucketDeleteSubresourceKeepsBucket() async throws {
+        let bucketName = "unsupported-delete-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            for subresource in ["website", "encryption", "acl"] {
+                let signed = signedHeaders(
+                    for: .DELETE, path: "/\(bucketName)", query: subresource)
+                try await app.test(
+                    .DELETE, "/\(bucketName)?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                        #expect(
+                            res.body.string.contains("<Code>NotImplemented</Code>"),
+                            "\(subresource)")
+                    })
+            }
+
+            let headSigned = signedHeaders(for: .HEAD, path: "/\(bucketName)")
+            try await app.test(
+                .HEAD, "/\(bucketName)",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: headSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                })
+        }
+    }
+
+    @Test("unsupported bucket GET subresource is declined instead of listing")
+    func testUnsupportedBucketGetSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-get-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            for subresource in ["acl", "encryption", "website"] {
+                let signed = signedHeaders(
+                    for: .GET, path: "/\(bucketName)", query: subresource)
+                try await app.test(
+                    .GET, "/\(bucketName)?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                        #expect(
+                            !res.body.string.contains("ListBucketResult"), "\(subresource)")
+                    })
+            }
+        }
+    }
+
+    @Test("unsupported bucket PUT subresource is declined instead of creating")
+    func testUnsupportedBucketPutSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-put-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            let body = Data("<AccessControlPolicy/>".utf8)
+            let signed = signedHeaders(
+                for: .PUT, path: "/\(bucketName)", query: "acl", body: body)
+            try await app.test(
+                .PUT, "/\(bucketName)?acl",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                    req.body = ByteBuffer(data: body)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .notImplemented)
+                })
+        }
+    }
 }
