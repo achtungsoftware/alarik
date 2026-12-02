@@ -61,7 +61,13 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName,
+            implemented: [
+                "cors", "lifecycle", "location", "notification", "policy",
+                "publicaccessblock", "replication", "tagging", "uploads", "versioning",
+                "versions",
+            ])
 
         let query = req.url.query ?? ""
         let queryNames = S3Service.queryParameterNames(from: query)
@@ -178,7 +184,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: [])
 
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
         let response = S3Service.buildStandardResponse(status: .ok, requestId: req.id)
@@ -343,7 +350,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: [])
 
         // Check for versionId query parameter
         let versionId = req.query[String.self, at: "versionId"]
@@ -480,7 +488,12 @@ struct S3Controller: RouteCollection {
             )
         }
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName,
+            implemented: [
+                "cors", "lifecycle", "notification", "policy", "publicaccessblock",
+                "replication", "tagging", "versioning",
+            ])
 
         // Authenticate BEFORE the existence check - answering 409 to unsigned requests
         // would let anyone enumerate bucket names without credentials
@@ -821,7 +834,11 @@ struct S3Controller: RouteCollection {
             throw S3Error(status: .forbidden, code: "AccessDenied", message: "Access Denied")
         }
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName,
+            implemented: [
+                "cors", "lifecycle", "policy", "publicaccessblock", "replication", "tagging",
+            ])
 
         let notEmpty: Bool
         do {
@@ -893,7 +910,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: ["tagging"])
 
         let authInfo = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
@@ -1822,7 +1840,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: ["attributes", "tagging"])
 
         // ListParts (GET with uploadId) always requires strict auth - it isn't in the
         // public-access whitelist, so it's checked before any anonymous-access decision.
@@ -2096,7 +2115,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: ["tagging"])
 
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
@@ -2214,7 +2234,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: ["delete"])
 
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
@@ -2399,7 +2420,8 @@ struct S3Controller: RouteCollection {
         try await S3Service.verifyBucketExists(
             bucketName, app: req.application, requestId: req.id)
 
-        try await S3Service.rejectUnsupportedSubresource(req: req, bucketName: bucketName)
+        try await S3Service.rejectUnsupportedSubresource(
+            req: req, bucketName: bucketName, implemented: ["uploads"])
 
         _ = try await S3Service.authenticateWithCache(req: req, bucketName: bucketName)
 
