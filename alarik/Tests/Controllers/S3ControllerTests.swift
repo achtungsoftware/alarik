@@ -4275,4 +4275,82 @@ struct S3ControllerTests {
             #expect(stored.meta.replicationStatus == "REPLICA")
         }
     }
+
+    @Test("CreateMultipartUpload reports the effective checksum type")
+    func testCreateMultipartUploadChecksumType() async throws {
+        let bucketName = "test-create-mpu-checksum-type"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            // The requested type is echoed back.
+            let compositeSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/explicit.txt", query: "uploads",
+                additionalHeaders: [
+                    "x-amz-checksum-algorithm": "SHA256",
+                    "x-amz-checksum-type": "COMPOSITE",
+                ])
+            try await app.test(
+                .POST, "/\(bucketName)/explicit.txt?uploads",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: compositeSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.headers.first(name: "x-amz-checksum-algorithm") == "SHA256")
+                    #expect(res.headers.first(name: "x-amz-checksum-type") == "COMPOSITE")
+                })
+
+            // SHA256 has no full-object form, so COMPOSITE is the effective default.
+            let defaultSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/default.txt", query: "uploads",
+                additionalHeaders: ["x-amz-checksum-algorithm": "SHA256"])
+            try await app.test(
+                .POST, "/\(bucketName)/default.txt?uploads",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: defaultSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.headers.first(name: "x-amz-checksum-type") == "COMPOSITE")
+                })
+
+            // CRC32 allows either type, so the requested FULL_OBJECT is honored, not defaulted.
+            let fullObjectSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/full.txt", query: "uploads",
+                additionalHeaders: [
+                    "x-amz-checksum-algorithm": "CRC32",
+                    "x-amz-checksum-type": "FULL_OBJECT",
+                ])
+            try await app.test(
+                .POST, "/\(bucketName)/full.txt?uploads",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: fullObjectSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.headers.first(name: "x-amz-checksum-algorithm") == "CRC32")
+                    #expect(res.headers.first(name: "x-amz-checksum-type") == "FULL_OBJECT")
+                })
+        }
+    }
+
+    @Test("ListBuckets reports the authenticated user as owner")
+    func testListBucketsOwner() async throws {
+        let bucketName = "test-list-buckets-owner"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            let signed = signedHeaders(for: .GET, path: "/")
+            try await app.test(
+                .GET, "/",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: signed)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.body.string.contains("<DisplayName>alarik</DisplayName>"))
+                    #expect(!res.body.string.contains("vapor-user"))
+                })
+        }
+    }
 }

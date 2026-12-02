@@ -398,8 +398,11 @@ struct S3Controller: RouteCollection {
         let userId = key.userId
 
         let buckets = await Bucket.all(app: req.application).filter { $0.userId == userId }
+        let user = try? await User.find(app: req.application, id: userId)
 
-        let xmlData: Data = try ListAllMyBucketsResultDTO.s3XMLContainer(buckets)
+        let xmlData: Data = try ListAllMyBucketsResultDTO.s3XMLContainer(
+            buckets,
+            owner: .init(id: userId.uuidString, displayName: user?.username ?? ""))
         return S3Service.buildXMLResponse(data: xmlData)
     }
 
@@ -2471,6 +2474,12 @@ struct S3Controller: RouteCollection {
         if let checksumAlgorithm {
             response.headers.replaceOrAdd(
                 name: "x-amz-checksum-algorithm", value: checksumAlgorithm.uppercased())
+            response.headers.replaceOrAdd(
+                name: "x-amz-checksum-type",
+                value: ObjectChecksum.multipartChecksumType(
+                    algorithm: checksumAlgorithm,
+                    requested: checksumType.flatMap(ObjectChecksum.ChecksumType.init)
+                ).rawValue)
         }
         return response
     }
