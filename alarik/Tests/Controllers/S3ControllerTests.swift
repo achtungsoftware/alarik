@@ -4313,6 +4313,24 @@ struct S3ControllerTests {
                     #expect(res.status == .ok)
                     #expect(res.headers.first(name: "x-amz-checksum-type") == "COMPOSITE")
                 })
+
+            // CRC32 allows either type, so the requested FULL_OBJECT is honored, not defaulted.
+            let fullObjectSigned = signedHeaders(
+                for: .POST, path: "/\(bucketName)/full.txt", query: "uploads",
+                additionalHeaders: [
+                    "x-amz-checksum-algorithm": "CRC32",
+                    "x-amz-checksum-type": "FULL_OBJECT",
+                ])
+            try await app.test(
+                .POST, "/\(bucketName)/full.txt?uploads",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: fullObjectSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.headers.first(name: "x-amz-checksum-algorithm") == "CRC32")
+                    #expect(res.headers.first(name: "x-amz-checksum-type") == "FULL_OBJECT")
+                })
         }
     }
 
