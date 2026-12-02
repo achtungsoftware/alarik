@@ -4275,4 +4275,183 @@ struct S3ControllerTests {
             #expect(stored.meta.replicationStatus == "REPLICA")
         }
     }
+
+    @Test("unsupported bucket DELETE subresource is declined and does not delete the bucket")
+    func testUnsupportedBucketDeleteSubresourceKeepsBucket() async throws {
+        let bucketName = "unsupported-delete-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            for subresource in [
+                "website", "encryption", "acl", "versioning", "location", "notification",
+            ] {
+                let signed = signedHeaders(
+                    for: .DELETE, path: "/\(bucketName)", query: subresource)
+                try await app.test(
+                    .DELETE, "/\(bucketName)?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                        #expect(
+                            res.body.string.contains("<Code>NotImplemented</Code>"),
+                            "\(subresource)")
+                    })
+            }
+
+            let headSigned = signedHeaders(for: .HEAD, path: "/\(bucketName)")
+            try await app.test(
+                .HEAD, "/\(bucketName)",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: headSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                })
+        }
+    }
+
+    @Test("unsupported bucket GET subresource is declined instead of listing")
+    func testUnsupportedBucketGetSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-get-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            for subresource in ["acl", "encryption", "website", "delete"] {
+                let signed = signedHeaders(
+                    for: .GET, path: "/\(bucketName)", query: subresource)
+                try await app.test(
+                    .GET, "/\(bucketName)?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                        #expect(
+                            !res.body.string.contains("ListBucketResult"), "\(subresource)")
+                    })
+            }
+        }
+    }
+
+    @Test("unsupported bucket PUT subresource is declined instead of creating")
+    func testUnsupportedBucketPutSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-put-subresource"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+
+            let body = Data("<AccessControlPolicy/>".utf8)
+            for subresource in ["acl", "location", "versions"] {
+                let signed = signedHeaders(
+                    for: .PUT, path: "/\(bucketName)", query: subresource, body: body)
+                try await app.test(
+                    .PUT, "/\(bucketName)?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                        req.body = ByteBuffer(data: body)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                    })
+            }
+        }
+    }
+
+    @Test("unsupported object PUT subresource leaves the object unchanged")
+    func testUnsupportedObjectPutSubresourceKeepsPayload() async throws {
+        let bucketName = "unsupported-object-put"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            let retention = Data(
+                "<Retention><Mode>COMPLIANCE</Mode></Retention>".utf8)
+            for subresource in ["retention", "versioning", "uploads"] {
+                let signed = signedHeaders(
+                    for: .PUT, path: "/\(bucketName)/backup.vbk", query: subresource,
+                    body: retention)
+                try await app.test(
+                    .PUT, "/\(bucketName)/backup.vbk?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                        req.body = ByteBuffer(data: retention)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                    })
+            }
+
+            let getSigned = signedHeaders(
+                for: .GET, path: "/\(bucketName)/backup.vbk")
+            try await app.test(
+                .GET, "/\(bucketName)/backup.vbk",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: getSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                    #expect(res.body.string == "original")
+                })
+        }
+    }
+
+    @Test("unsupported object GET subresource is declined instead of returning the payload")
+    func testUnsupportedObjectGetSubresourceIsDeclined() async throws {
+        let bucketName = "unsupported-object-get"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            for subresource in ["acl", "versioning", "uploads"] {
+                let signed = signedHeaders(
+                    for: .GET, path: "/\(bucketName)/backup.vbk", query: subresource)
+                try await app.test(
+                    .GET, "/\(bucketName)/backup.vbk?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                        #expect(!res.body.string.contains("original"), "\(subresource)")
+                    })
+            }
+        }
+    }
+
+    @Test("unsupported object DELETE subresource is declined and does not delete the object")
+    func testUnsupportedObjectDeleteSubresourceKeepsObject() async throws {
+        let bucketName = "unsupported-object-delete"
+        try await withApp { app in
+            try await createBucket(app, bucketName: bucketName)
+            try await putObject(
+                app, bucketName: bucketName, key: "backup.vbk", content: "original")
+
+            for subresource in ["retention", "uploads"] {
+                let signed = signedHeaders(
+                    for: .DELETE, path: "/\(bucketName)/backup.vbk", query: subresource)
+                try await app.test(
+                    .DELETE, "/\(bucketName)/backup.vbk?\(subresource)",
+                    beforeRequest: { req in
+                        req.headers.add(contentsOf: signed)
+                    },
+                    afterResponse: { res in
+                        #expect(res.status == .notImplemented, "\(subresource)")
+                    })
+            }
+
+            let headSigned = signedHeaders(
+                for: .HEAD, path: "/\(bucketName)/backup.vbk")
+            try await app.test(
+                .HEAD, "/\(bucketName)/backup.vbk",
+                beforeRequest: { req in
+                    req.headers.add(contentsOf: headSigned)
+                },
+                afterResponse: { res in
+                    #expect(res.status == .ok)
+                })
+        }
+    }
 }
