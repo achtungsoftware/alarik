@@ -791,6 +791,40 @@ struct S3Service {
             || names.contains("replication")
     }
 
+    /// Every S3 subresource name, implemented or not. A handler passes the names it answers for
+    /// its own method; any other name in this set is declined before the handler falls through to
+    /// its base operation - `DELETE /bucket?website` once deleted the bucket, and a name
+    /// implemented only for another method (`DELETE /bucket?versioning`) would do the same.
+    /// Explicit rather than "reject every unknown query parameter", because ordinary requests
+    /// carry versionId/partNumber/prefix/response-* parameters.
+    static let knownSubresources: Set<String> = [
+        "accelerate", "acl", "analytics", "attributes", "cors", "delete", "encryption",
+        "intelligent-tiering", "inventory", "legal-hold", "lifecycle", "location", "logging",
+        "metrics", "notification", "object-lock", "ownershipcontrols", "policy", "policystatus",
+        "publicaccessblock", "replication", "requestpayment", "restore", "retention", "select",
+        "tagging", "torrent", "uploads", "versioning", "versions", "website",
+    ]
+
+    /// Declines a request naming a known subresource outside `implemented` - the subresources the
+    /// calling handler answers for its method - with `501 NotImplemented`. Authenticates first, so
+    /// the answer can't be used to probe a bucket without credentials - the same order as the
+    /// existing `?notification` and `?replication` declines.
+    static func rejectUnsupportedSubresource(
+        req: Request, bucketName: String, implemented: Set<String>
+    ) async throws {
+        let names = queryParameterNames(from: req.url.query ?? "")
+        guard
+            let name = names.first(where: {
+                knownSubresources.contains($0) && !implemented.contains($0)
+            })
+        else { return }
+        _ = try await authenticateWithCache(req: req, bucketName: bucketName)
+        throw S3Error(
+            status: .notImplemented, code: "NotImplemented",
+            message: "The '?\(name)' subresource is not supported by this server.",
+            requestId: req.id)
+    }
+
     static func handleSubresourceQuery(query: String, req: Request, bucket: Bucket?) async throws
         -> Response?
     {
