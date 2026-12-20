@@ -49,20 +49,46 @@ enum SystemMetrics {
     /// system CPU percentage from two readings, same as the process variant.
     static func systemCPUTicks() -> (busy: UInt64, total: UInt64)? {
         #if os(Linux)
-            guard let stat = try? String(contentsOfFile: "/proc/stat", encoding: .utf8),
-                let cpuLine = stat.split(separator: "\n").first(where: { $0.hasPrefix("cpu ") })
-            else { return nil }
+            // Only the first line contains aggregate ticks. Avoid the whole-file
+            // Foundation Data -> String conversion that can trap on Linux procfs.
+            let fd = open("/proc/stat", O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
 
-            // "cpu  user nice system idle iowait irq softirq steal ..."
-            let fields = cpuLine.split(separator: " ").dropFirst().compactMap { UInt64($0) }
-            guard fields.count >= 4 else { return nil }
-
-            let total = fields.reduce(0, +)
-            let idle = fields[3] + (fields.count > 4 ? fields[4] : 0)  // idle + iowait
-            return (busy: total - idle, total: total)
+            // Ten UInt64 counters need at most 210 bytes plus the prefix.
+            var bytes = [UInt8](repeating: 0, count: 512)
+            let count = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            guard count > 0 else { return nil }
+            return parseCPUTicks(bytes.prefix(count))
         #else
             return nil
         #endif
+    }
+
+    /// Ignore an incomplete sample instead of reporting partial or misaligned counters.
+    static func parseCPUTicks(_ bytes: ArraySlice<UInt8>) -> (busy: UInt64, total: UInt64)? {
+        guard let end = bytes.firstIndex(of: 10), bytes.starts(with: "cpu ".utf8) else {
+            return nil
+        }
+        // cpu  user nice system idle iowait irq softirq steal ...
+        let fields = bytes[..<end].dropFirst(4).split(separator: 32)
+        guard fields.count >= 4 else { return nil }
+
+        var total: UInt64 = 0
+        var idle: UInt64 = 0
+        for (index, field) in fields.enumerated() {
+            var ticks: UInt64 = 0
+            for byte in field {
+                guard (48...57).contains(byte) else { return nil }
+                let digit = UInt64(byte - 48)
+                guard ticks <= (UInt64.max - digit) / 10 else { return nil }
+                ticks = ticks * 10 + digit
+            }
+            guard ticks <= UInt64.max - total else { return nil }
+            total += ticks
+            if index == 3 || index == 4 { idle += ticks }
+        }
+        return (busy: total - idle, total: total)
     }
 
     /// Resident set size (physical memory) of this process, in bytes.
