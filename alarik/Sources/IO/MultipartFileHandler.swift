@@ -216,8 +216,9 @@ struct MultipartFileHandler {
         partNumber: Int,
         sourcePath: String,
         sourceOffset: Int,
-        sourceSize: Int
-    ) throws -> String {
+        sourceSize: Int,
+        checksumAlgorithm: String? = nil
+    ) throws -> (etag: String, checksum: ObjectChecksum?) {
         guard partNumber >= 1 && partNumber <= 10000 else {
             throw MultipartError.invalidPartNumber(partNumber)
         }
@@ -229,10 +230,16 @@ struct MultipartFileHandler {
         let partPath = try partPath(for: bucketName, uploadId: uploadId, partNumber: partNumber)
         var writer = try AtomicObjectWriter(finalPath: partPath)
         var md5 = Insecure.MD5()
+        // Same pass as the ETag: re-reading the source range for the checksum would double
+        // the copy's IO.
+        var checksum = checksumAlgorithm.flatMap {
+            TrailerChecksum(trailerHeaderName: "x-amz-checksum-\($0)")
+        }
         do {
             var reader = WindowedFileReader()
             try reader.read(path: sourcePath, offset: sourceOffset, size: sourceSize) { slice in
                 md5.update(bufferPointer: slice)
+                checksum?.update(rawBufferPointer: slice)
                 try writer.writeRaw(slice)
             }
             try writer.finish()
@@ -242,10 +249,15 @@ struct MultipartFileHandler {
         }
 
         let etag = md5.finalize().hexString()
+        var partChecksum: ObjectChecksum?
+        if let checksumAlgorithm, let checksum {
+            partChecksum = ObjectChecksum(
+                algorithm: checksumAlgorithm, value: checksum.finalizeBase64(), type: .fullObject)
+        }
         try writePartMeta(
             bucketName: bucketName, uploadId: uploadId, partNumber: partNumber,
-            etag: etag, size: sourceSize)
-        return etag
+            etag: etag, size: sourceSize, checksum: partChecksum?.value)
+        return (etag, partChecksum)
     }
 
     private static func writePartMeta(
