@@ -687,7 +687,9 @@ enum MetadataStore {
     ) async throws {
         try await ErasureCodedDeleteCoordinator.removeVersion(
             app: app, bucketName: MetadataNamespace.bucketName, key: key, versionId: nil,
-            responsible: routing.peers, selfNodeId: routing.selfNodeId ?? UUID())
+            responsible: routing.peers, selfNodeId: routing.selfNodeId ?? UUID(),
+            // Metadata records never carry an Object Lock, so there is nothing to refuse.
+            removal: .delete(bypassGovernance: false))
     }
 
     private static func localShard0Exists(key: String) -> Bool {

@@ -146,14 +146,19 @@ struct ObjectFileHandler {
     /// payload that could be gigabytes. The payload is window-copied from the file to itself
     /// (safe: `AtomicObjectWriter` writes to a distinct temp file and only renames over the
     /// original once the copy is fully done).
+    ///
+    /// `transform` sees the metadata as it is under the key lock and may refuse the change by
+    /// throwing, which leaves the file untouched - how an Object Lock change is checked against
+    /// the state it replaces without a window for a concurrent delete or rewrite in between.
     static func rewriteMetadata(
-        bucketName: String, key: String, at path: String, transform: (inout ObjectMeta) -> Void
+        bucketName: String, key: String, at path: String,
+        transform: (inout ObjectMeta) throws -> Void
     ) throws -> ObjectMeta {
         try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
             let snapshot = try openPayloadSnapshot(path: path)
             defer { _ = POSIXFile.close(snapshot.fd) }
             var updatedMeta = snapshot.meta
-            transform(&updatedMeta)
+            try transform(&updatedMeta)
             try writeStreamed(
                 metadata: updatedMeta, payloadFd: snapshot.fd,
                 payloadOffset: snapshot.payloadOffset, payloadSize: snapshot.payloadSize,
@@ -1194,8 +1199,29 @@ struct ObjectFileHandler {
         return (versions, deleteMarkers, commonPrefixes, isTruncated, nextKeyMarker, nextVersionIdMarker)
     }
 
-    /// Deletes a specific version of an object
-    static func deleteVersion(bucketName: String, key: String, versionId: String) throws {
+    /// Throws `ObjectLockedError` when the object file at `path` is under an Object Lock that
+    /// refuses `removal`. Callers hold `ObjectKeyLock` for the key and remove the file inside
+    /// the same critical section, so a retention being set and a delete of the same version
+    /// cannot interleave: one of them sees the other's result.
+    ///
+    /// A header that cannot be read refuses nothing: there is no lock to honour in a file
+    /// that cannot be served either, and refusing would leave a corrupt object undeletable.
+    static func ensureRemovable(
+        at path: String, bucketName: String, key: String, removal: ObjectRemoval
+    ) throws {
+        guard case .delete = removal, let (meta, _) = try? read(from: path, loadData: false) else {
+            return
+        }
+        if removal.isRefused(by: meta.lock) {
+            throw ObjectLockedError(bucketName: bucketName, key: key, versionId: meta.versionId)
+        }
+    }
+
+    /// Deletes a specific version of an object. Throws `ObjectLockedError`, removing nothing,
+    /// when Object Lock refuses `removal`.
+    static func deleteVersion(
+        bucketName: String, key: String, versionId: String, removal: ObjectRemoval
+    ) throws {
         try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
             defer { StorageStatsService.shared.noteChange(bucketName: bucketName) }
             let path = versionedPath(for: bucketName, key: key, versionId: versionId)
@@ -1210,6 +1236,8 @@ struct ObjectFileHandler {
                 if versionId == "null" {
                     let plainPath = storagePath(for: bucketName, key: key)
                     if FileManager.default.fileExists(atPath: plainPath) {
+                        try ensureRemovable(
+                            at: plainPath, bucketName: bucketName, key: key, removal: removal)
                         try FileManager.default.removeItem(atPath: plainPath)
                         pruneEmptyParentDirectories(forKey: key, bucketName: bucketName)
                         return
@@ -1217,6 +1245,8 @@ struct ObjectFileHandler {
                 }
                 throw StorageError.versionNotFound(bucket: bucketName, key: key, versionId: versionId)
             }
+
+            try ensureRemovable(at: path, bucketName: bucketName, key: key, removal: removal)
 
             // Check if this is the latest version
             let isLatest = try getLatestVersionId(bucketName: bucketName, key: key) == versionId
@@ -1270,14 +1300,29 @@ struct ObjectFileHandler {
     /// overwritten with a delete marker, while every other genuinely-versioned object stays
     /// untouched and retrievable by its real version ID. Using `createDeleteMarker` here would be
     /// wrong: it mints a fresh random version ID instead of the "null" S3 expects.
-    static func createNullVersionDeleteMarker(bucketName: String, key: String) throws -> ObjectMeta {
+    ///
+    /// Unlike a marker in an `.enabled` bucket, this one replaces bytes - the "null" version it
+    /// stands in for - so it is a removal like any other and throws `ObjectLockedError` when
+    /// that version is locked. A bucket with Object Lock cannot be suspended, so this only
+    /// fires for a node acting on a stale versioning state; it is what keeps that node from
+    /// destroying the version anyway.
+    static func createNullVersionDeleteMarker(
+        bucketName: String, key: String, removal: ObjectRemoval
+    ) throws -> ObjectMeta {
         return try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
+            let nullVersionPath = versionedPath(for: bucketName, key: key, versionId: "null")
+            if FileManager.default.fileExists(atPath: nullVersionPath) {
+                try ensureRemovable(
+                    at: nullVersionPath, bucketName: bucketName, key: key, removal: removal)
+            }
+
             // The existing "null" version may currently live at the plain non-versioned path (an
             // object written before versioning was ever enabled on this bucket) rather than inside
             // .versions/ - deleteVersion(versionId: "null") already knows this, so the marker write
             // below doesn't silently leave that plain file behind as an orphaned duplicate.
             let plainPath = storagePath(for: bucketName, key: key)
             if FileManager.default.fileExists(atPath: plainPath) {
+                try ensureRemovable(at: plainPath, bucketName: bucketName, key: key, removal: removal)
                 try FileManager.default.removeItem(atPath: plainPath)
             }
 

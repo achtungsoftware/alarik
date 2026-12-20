@@ -188,6 +188,21 @@ enum CacheReloadDispatch {
         case ("bucketCORS", .remove):
             await BucketCORSCache.shared.removeBucket(bucketName)
 
+        case ("bucketObjectLock", .upsert):
+            // A found bucket is always a definitive answer here, configured or not. Versioning
+            // is taken from the same record: Object Lock only exists on a versioned bucket, and a
+            // node that learned of the lock but still held "unversioned" would overwrite the
+            // very versions the lock is there to keep.
+            if let bucket = try await Bucket.find(app: app, name: bucketName) {
+                await BucketObjectLockCache.shared.setConfiguration(
+                    for: bucketName, configuration: bucket.objectLock)
+                if let status = VersioningStatus(rawValue: bucket.versioningStatus) {
+                    await BucketVersioningCache.shared.setStatus(for: bucketName, status: status)
+                }
+            }
+        case ("bucketObjectLock", .remove):
+            await BucketObjectLockCache.shared.removeBucket(bucketName)
+
         case ("clusterNode", .upsert):
             let nodeId = message.key
             guard let uuid = UUID(uuidString: nodeId) else { break }

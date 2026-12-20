@@ -81,7 +81,8 @@ struct MultipartFileHandler {
         checksumAlgorithm: String? = nil,
         checksumType: String? = nil,
         httpHeaders: [String: String]? = nil,
-        replicationStatus: String? = nil
+        replicationStatus: String? = nil,
+        objectLock: ObjectLockRequest? = nil
     ) throws -> String {
         let uploadId = generateUploadId()
         let uploadDir = try uploadPath(for: bucketName, uploadId: uploadId)
@@ -103,7 +104,8 @@ struct MultipartFileHandler {
             checksumAlgorithm: checksumAlgorithm,
             checksumType: checksumType,
             httpHeaders: httpHeaders,
-            replicationStatus: replicationStatus
+            replicationStatus: replicationStatus,
+            objectLock: objectLock
         )
 
         try writeAtomically(
@@ -346,16 +348,23 @@ struct MultipartFileHandler {
             bucketName: bucketName, uploadId: uploadId, liveDirectory: live, directory: claimed)
     }
 
+    /// `bucketLock` is the bucket's Object Lock configuration at completion: with it the
+    /// assembled version takes the lock its CreateMultipartUpload asked for, else the bucket's
+    /// default retention. Without it (no Object Lock on the bucket) the version is unlocked.
     static func prepareCompletion(
-        claim: CompletionClaim, parts: [(partNumber: Int, etag: String)]
+        claim: CompletionClaim, parts: [(partNumber: Int, etag: String)],
+        bucketLock: ObjectLockConfiguration? = nil
     ) throws -> CompletionPlan {
-        try prepareCompletion(uploadDirectory: claim.directory, bucketName: claim.bucketName, parts: parts)
+        try prepareCompletion(
+            uploadDirectory: claim.directory, bucketName: claim.bucketName, parts: parts,
+            bucketLock: bucketLock)
     }
 
     private static func prepareCompletion(
         uploadDirectory: String,
         bucketName: String,
-        parts: [(partNumber: Int, etag: String)]
+        parts: [(partNumber: Int, etag: String)],
+        bucketLock: ObjectLockConfiguration? = nil
     ) throws -> CompletionPlan {
         // Read upload metadata
         let metaPath = uploadDirectory + "meta.json"
@@ -466,6 +475,8 @@ struct MultipartFileHandler {
         objectMeta.parts = partDetails
         objectMeta.httpHeaders = uploadMeta.httpHeaders
         objectMeta.replicationStatus = uploadMeta.replicationStatus
+        objectMeta.lock = ObjectLockState.forNewObject(
+            request: uploadMeta.objectLock, bucket: bucketLock, createdAt: objectMeta.updatedAt)
 
         // Object checksum: only when the upload pinned an algorithm at Create and every part
         // carried a checksum (a single missing one makes it unverifiable, so we store none rather
@@ -514,9 +525,10 @@ struct MultipartFileHandler {
     static func completeUpload(
         claim: CompletionClaim,
         parts: [(partNumber: Int, etag: String)],
-        versioningStatus: VersioningStatus
+        versioningStatus: VersioningStatus,
+        bucketLock: ObjectLockConfiguration? = nil
     ) throws -> (etag: String, size: Int, versionId: String?, checksum: ObjectChecksum?) {
-        let plan = try prepareCompletion(claim: claim, parts: parts)
+        let plan = try prepareCompletion(claim: claim, parts: parts, bucketLock: bucketLock)
 
         var versionId: String? = nil
         if versioningStatus != .disabled {

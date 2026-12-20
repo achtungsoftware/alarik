@@ -225,6 +225,17 @@ struct InternalClusterObjectController: RouteCollection {
             let promotesLatest = versioningStatus != .disabled && meta.isLatest
             try await threadPool.runIfActive {
                 try ObjectKeyLock.withLock(bucketName: meta.bucketName, key: meta.key) {
+                    // A push of a version this node already holds only ever differs in metadata,
+                    // and the sender's may be the older of the two (a push that travelled late,
+                    // a rewrite coordinated by a node that had not caught up). The Object Lock
+                    // state is merged rather than taken as sent, so such a push cannot lift a
+                    // lock this node already knows of. One failed `open` for a new version.
+                    var meta = meta
+                    if let (held, _) = try? ObjectFileHandler.read(from: path, loadData: false),
+                        held.versionId == meta.versionId, held.etag == meta.etag
+                    {
+                        meta.lock = ObjectLockState.merged(held.lock, meta.lock)
+                    }
                     try ObjectFileHandler.writeStreamed(
                         metadata: meta, payloadFile: spoolPath, payloadOffset: 0,
                         payloadSize: payloadSize, to: path)
@@ -273,6 +284,10 @@ struct InternalClusterObjectController: RouteCollection {
     ///   but that some other node's request landed on (a Multi-Object-Delete batch key routed via
     ///   `ObjectRoutingService.coordinationTarget`) - runs the full local-delete-then-replicate-
     ///   to-peers sequence, exactly as if the client's request had reached it directly.
+    ///
+    /// Either way this node's own copy answers to Object Lock (`ObjectRemoval`, sent by the
+    /// caller): a copy it refuses to give up is reported as `ObjectLockedError.peerStatus`, so
+    /// no node ever drops a locked version on another node's word alone.
     @Sendable
     func handleDelete(req: Request) async throws -> Response {
         guard
@@ -284,17 +299,26 @@ struct InternalClusterObjectController: RouteCollection {
         let versionId = req.query[String.self, at: "versionId"]
         let versioningStatus = await BucketVersioningCache.shared.resolvedStatus(app: req.application, bucket: bucketName)
 
+        let removal = ObjectRemoval(internalQueryOf: req)
         let outcome: S3Service.ObjectDeleteOutcome
-        if req.query[Bool.self, at: "coordinate"] == true {
-            let (_, peers, _) = await ObjectRoutingService.coordinationTarget(
-                req: req, bucketName: bucketName, key: key)
-            outcome = try await ClusterReplicationService.coordinateDelete(
-                app: req.application, bucketName: bucketName, key: key, versionId: versionId,
-                versioningStatus: versioningStatus, peers: peers)
-        } else {
-            outcome = try S3Service.deleteObject(
-                bucketName: bucketName, key: key, versionId: versionId,
-                versioningStatus: versioningStatus, expectedETag: req.query[String.self, at: "etag"])
+        do {
+            if req.query[Bool.self, at: "coordinate"] == true {
+                let (_, peers, _) = await ObjectRoutingService.coordinationTarget(
+                    req: req, bucketName: bucketName, key: key)
+                outcome = try await ClusterReplicationService.coordinateDelete(
+                    app: req.application, bucketName: bucketName, key: key, versionId: versionId,
+                    versioningStatus: versioningStatus, peers: peers, removal: removal)
+            } else {
+                let expectedETag = req.query[String.self, at: "etag"]
+                outcome = try await req.application.threadPool.runIfActive {
+                    try S3Service.deleteObject(
+                        bucketName: bucketName, key: key, versionId: versionId,
+                        versioningStatus: versioningStatus, expectedETag: expectedETag,
+                        removal: removal)
+                }
+            }
+        } catch is ObjectLockedError {
+            throw Abort(ObjectLockedError.peerStatus, reason: "Protected by Object Lock")
         }
 
         let response = Response(status: .ok)

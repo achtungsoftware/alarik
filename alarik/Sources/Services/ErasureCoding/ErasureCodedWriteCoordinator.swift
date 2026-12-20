@@ -211,8 +211,11 @@ enum ErasureCodedWriteCoordinator {
         await withTaskGroup(of: Void.self) { group in
             for (offset, peer) in peers.enumerated() where delivered.contains(offset + 1) {
                 group.addTask {
+                    // `.relocation`: the write was never acknowledged, so these shards are not
+                    // a version yet - even when the object asked for a retention.
                     try? await ClusterReplicationClient.deleteShard(
-                        app: app, to: peer, bucketName: bucketName, key: key, versionId: versionId)
+                        app: app, to: peer, bucketName: bucketName, key: key, versionId: versionId,
+                        removal: .relocation)
                 }
             }
         }
@@ -337,41 +340,71 @@ enum ErasureCodedWriteCoordinator {
     /// peers, matching `ClusterReplicationService.replicateWrite`'s handling of the equivalent
     /// plain-object metadata push - an in-place edit has no outbox task backing it, so a peer
     /// that misses this update just stays stale until the next full write to that key.
+    ///
+    /// `requireQuorum` is for the one kind of metadata where "stale until the next write" is
+    /// not acceptable: Object Lock. With it the rewrite throws `.quorumNotReached` unless as
+    /// many shard holders took the change as a write needs to be acknowledged - enough that
+    /// the version stays decodable from shards that know of the lock, since every holder
+    /// refuses to delete a shard its own header says is locked. Nothing is rolled back on
+    /// failure: the change is idempotent, and the client's retry completes it.
+    ///
+    /// `transform` runs against this node's own shard under the key lock and may refuse the
+    /// change by throwing, which leaves every shard untouched.
     static func rewriteMetadata(
         app: Application, bucketName: String, key: String, versionId: String?,
-        responsible: [ClusterNodeInfo], selfNodeId: UUID,
-        transform: @escaping @Sendable (inout ObjectMeta) -> Void
+        responsible: [ClusterNodeInfo], selfNodeId: UUID, requireQuorum: Bool = false,
+        transform: @escaping @Sendable (inout ObjectMeta) throws -> Void
     ) async throws -> ObjectMeta {
-        // Whatever indices this node actually holds - not the one its rank implies, which is a
-        // different thing entirely once placement has drifted.
-        let localIndices = ErasureCodedObjectHandler.locallyHeldShardIndices(
-            bucketName: bucketName, key: key, versionId: versionId)
-        guard let firstIndex = localIndices.first else {
-            throw ErasureCodedRebalanceError.insufficientResponsibleNodes(
-                required: 1, found: 0)
-        }
-
         let updatedHeader = try await S3Service.offloadBlockingIO(app) {
-            var header: ErasureCodedShardHeader?
-            for index in localIndices {
-                let path = ErasureCodedObjectHandler.shardPath(
-                    bucketName: bucketName, key: key, versionId: versionId, shardIndex: index)
-                let rewritten = try ErasureCodedObjectHandler.rewriteShardMetadata(
-                    at: path, transform: transform)
-                if index == firstIndex { header = rewritten }
+            try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
+                // Whatever indices this node actually holds - not the one its rank implies,
+                // which is a different thing entirely once placement has drifted.
+                let localIndices = ErasureCodedObjectHandler.locallyHeldShardIndices(
+                    bucketName: bucketName, key: key, versionId: versionId)
+                guard !localIndices.isEmpty else {
+                    throw ErasureCodedRebalanceError.insufficientResponsibleNodes(
+                        required: 1, found: 0)
+                }
+                var header: ErasureCodedShardHeader?
+                for index in localIndices {
+                    let path = ErasureCodedObjectHandler.shardPath(
+                        bucketName: bucketName, key: key, versionId: versionId, shardIndex: index)
+                    // The first shard decides; any further one (transiently held during a
+                    // reindex) takes the same metadata rather than a second verdict.
+                    if let decided = header {
+                        _ = try ErasureCodedObjectHandler.rewriteShardMetadata(at: path) {
+                            $0 = decided.objectMeta
+                        }
+                    } else {
+                        header = try ErasureCodedObjectHandler.rewriteShardMetadata(
+                            at: path, transform: transform)
+                    }
+                }
+                return header!
             }
-            return header!
         }
         let updatedMeta = updatedHeader.objectMeta
 
         // The index sent is a hint only; each peer patches whatever it holds.
-        await withTaskGroup(of: Void.self) { group in
-            for peer in responsible where peer.id != selfNodeId {
+        let peers = responsible.filter { $0.id != selfNodeId }
+        var acknowledged = 1
+        await withTaskGroup(of: Bool.self) { group in
+            for peer in peers {
                 group.addTask {
-                    try? await ClusterReplicationClient.patchShardMetadata(
+                    (try? await ClusterReplicationClient.patchShardMetadata(
                         app: app, to: peer, bucketName: bucketName, key: key, versionId: versionId,
-                        shardIndex: 0, meta: updatedMeta)
+                        shardIndex: 0, meta: updatedMeta)) != nil
                 }
+            }
+            for await ok in group where ok { acknowledged += 1 }
+        }
+
+        if requireQuorum {
+            let quorum = PlacementService.ecQuorumThreshold(
+                dataShards: updatedHeader.dataShards, parityShards: updatedHeader.parityShards)
+            guard acknowledged >= quorum else {
+                throw ErasureCodedCoordinatorError.quorumNotReached(
+                    required: quorum, achieved: acknowledged)
             }
         }
         return updatedMeta

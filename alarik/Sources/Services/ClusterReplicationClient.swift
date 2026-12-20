@@ -179,9 +179,12 @@ enum ClusterReplicationClient {
     @discardableResult
     /// `expectedETag` names the generation a non-versioned delete removes (see
     /// `ClusterReplicationTask.expectedETag`); the receiver leaves a newer object alone.
+    /// `removal` travels with the request so the receiver applies Object Lock to its own copy;
+    /// a copy it refuses to give up surfaces here as `ObjectLockedError`.
     static func deleteObject(
         app: Application, to node: ClusterNodeInfo, bucketName: String, key: String,
-        versionId: String?, coordinate: Bool = false, expectedETag: String? = nil
+        versionId: String?, coordinate: Bool = false, expectedETag: String? = nil,
+        removal: ObjectRemoval
     ) async throws -> S3Service.ObjectDeleteOutcome {
         guard let config = app.storage[ClusterConfigurationKey.self] else {
             throw ClusterConfigurationError(description: "This node is not part of a cluster.")
@@ -202,11 +205,15 @@ enum ClusterReplicationClient {
         if let expectedETag {
             url += "&etag=" + (expectedETag.addingPercentEncoding(withAllowedCharacters: allowed) ?? expectedETag)
         }
+        url += removal.internalQuerySuffix
         var outbound = HTTPClientRequest.internalCluster(
             url: url, method: .DELETE, secret: config.secret)
 
         let response = try await app.http.client.shared.execute(
             outbound, timeout: requestTimeout, logger: app.logger)
+        if response.status == ObjectLockedError.peerStatus {
+            throw ObjectLockedError(bucketName: bucketName, key: key, versionId: versionId)
+        }
         guard (200..<300).contains(response.status.code) else {
             throw ClusterProxyError.pushFailed(status: Int(response.status.code))
         }
@@ -702,9 +709,10 @@ enum ClusterReplicationClient {
     /// genuine object deletes and for rebalance reclaim (see `ClusterRebalanceService`'s
     /// `.reclaim` pattern, which this mirrors exactly, including targeting `node == self`).
     /// `expectedETag`: as for `deleteObject` - a shard of a re-created generation stays.
+    /// `removal`: as for `deleteObject` - a locked shard stays and throws `ObjectLockedError`.
     static func deleteShard(
         app: Application, to node: ClusterNodeInfo, bucketName: String, key: String,
-        versionId: String?, expectedETag: String? = nil
+        versionId: String?, expectedETag: String? = nil, removal: ObjectRemoval
     ) async throws {
         guard let config = app.storage[ClusterConfigurationKey.self] else {
             throw ClusterConfigurationError(description: "This node is not part of a cluster.")
@@ -721,11 +729,15 @@ enum ClusterReplicationClient {
         if let expectedETag {
             url += "&etag=" + (expectedETag.addingPercentEncoding(withAllowedCharacters: allowed) ?? expectedETag)
         }
+        url += removal.internalQuerySuffix
         var outbound = HTTPClientRequest.internalCluster(
             url: url, method: .DELETE, secret: config.secret)
 
         let response = try await app.http.client.shared.execute(
             outbound, timeout: requestTimeout, logger: app.logger)
+        if response.status == ObjectLockedError.peerStatus {
+            throw ObjectLockedError(bucketName: bucketName, key: key, versionId: versionId)
+        }
         guard (200..<300).contains(response.status.code) else {
             throw ClusterProxyError.pushFailed(status: Int(response.status.code))
         }

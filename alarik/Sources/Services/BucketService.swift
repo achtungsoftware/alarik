@@ -22,7 +22,8 @@ struct BucketService {
         app: Application,
         bucketName: String,
         userId: UUID,
-        versioningEnabled: Bool = false
+        versioningEnabled: Bool = false,
+        objectLockEnabled: Bool = false
     )
         async throws
     {
@@ -38,9 +39,15 @@ struct BucketService {
                 message: "This bucket name is reserved.")
         }
 
+        // Object Lock only works on a versioned bucket, so creating one with it turns
+        // versioning on as well (verified against the Object Lock user guide).
+        let versioningStatus: VersioningStatus =
+            versioningEnabled || objectLockEnabled ? .enabled : .disabled
         let bucket: Bucket = Bucket(
-            name: bucketName, userId: userId,
-            versioningStatus: versioningEnabled ? .enabled : .disabled)
+            name: bucketName, userId: userId, versioningStatus: versioningStatus)
+        if objectLockEnabled {
+            bucket.objectLock = ObjectLockConfiguration(defaultRetention: nil)
+        }
 
         // Deliberately outside the do/catch below: if this fails (the name is already taken -
         // `create` is a `putIfAbsent`), nothing has been created yet, so there is nothing to
@@ -72,9 +79,13 @@ struct BucketService {
             }
 
             await BucketVersioningCache.shared.addBucket(
-                bucketName, versioningStatus: versioningEnabled ? .enabled : .disabled)
+                bucketName, versioningStatus: versioningStatus)
             CacheInvalidationService.notify(
                 app: app, cache: "bucketVersioning", op: .upsert, key: bucketName)
+            await BucketObjectLockCache.shared.setConfiguration(
+                for: bucketName, configuration: bucket.objectLock)
+            CacheInvalidationService.notify(
+                app: app, cache: "bucketObjectLock", op: .upsert, key: bucketName)
         } catch {
             // Best-effort: each step rolls back independently, so a failure in one (e.g. the
             // directory was never created) doesn't prevent the others from running, and the
@@ -84,6 +95,9 @@ struct BucketService {
             await BucketVersioningCache.shared.removeBucket(bucketName)
             CacheInvalidationService.notify(
                 app: app, cache: "bucketVersioning", op: .remove, key: bucketName)
+            await BucketObjectLockCache.shared.removeBucket(bucketName)
+            CacheInvalidationService.notify(
+                app: app, cache: "bucketObjectLock", op: .remove, key: bucketName)
             throw error
         }
     }
@@ -131,6 +145,9 @@ struct BucketService {
         await BucketCORSCache.shared.removeBucket(bucketName)
         CacheInvalidationService.notify(
             app: req.application, cache: "bucketCORS", op: .remove, key: bucketName)
+        await BucketObjectLockCache.shared.removeBucket(bucketName)
+        CacheInvalidationService.notify(
+            app: req.application, cache: "bucketObjectLock", op: .remove, key: bucketName)
 
         // Drop any queued webhook deliveries / replication tasks for the deleted bucket -
         // retrying them would announce or push objects for a bucket that no longer exists.
@@ -159,6 +176,16 @@ struct BucketService {
     /// folder delete already use - so a force-deleted bucket's data is actually gone everywhere,
     /// not just on whichever node happened to field the delete request.
     private static func deleteAllObjectsClusterWide(req: Request, bucketName: String) async throws {
+        // A bucket with Object Lock is looked over before anything is removed. The deletes
+        // below would refuse a locked version on their own, but only on reaching it - by which
+        // time every unlocked version listed before it is gone, and the bucket is left half
+        // emptied by a request that was always going to fail.
+        if await BucketObjectLockCache.shared.resolvedConfiguration(
+            app: req.application, bucket: bucketName) != nil
+        {
+            try await requireNoLockedVersions(req: req, bucketName: bucketName)
+        }
+
         var keyMarker: String?
         var versionIdMarker: String?
         repeat {
@@ -176,6 +203,29 @@ struct BucketService {
                 _ = try await ClusterReplicationService.deleteObjectClusterWide(
                     req: req, bucketName: bucketName, key: entry.key, versionId: entry.versionId,
                     versioningStatus: .disabled)
+            }
+
+            keyMarker = isTruncated ? nextKeyMarker : nil
+            versionIdMarker = isTruncated ? nextVersionIdMarker : nil
+        } while keyMarker != nil
+    }
+
+    /// Throws `ObjectLockedError` for the first version in the bucket that a delete without
+    /// governance bypass would be refused for. Read from the listing's own headers, so it costs
+    /// one extra listing pass and no per-version reads.
+    private static func requireNoLockedVersions(req: Request, bucketName: String) async throws {
+        let removal = ObjectRemoval.delete(bypassGovernance: false)
+        var keyMarker: String?
+        var versionIdMarker: String?
+        repeat {
+            let (versions, _, _, isTruncated, nextKeyMarker, nextVersionIdMarker) =
+                try await ClusterListingService.listAllVersions(
+                    req: req, bucketName: bucketName, prefix: "", delimiter: nil,
+                    keyMarker: keyMarker, versionIdMarker: versionIdMarker, maxKeys: 1000)
+
+            if let locked = versions.first(where: { removal.isRefused(by: $0.lock) }) {
+                throw ObjectLockedError(
+                    bucketName: bucketName, key: locked.key, versionId: locked.versionId)
             }
 
             keyMarker = isTruncated ? nextKeyMarker : nil

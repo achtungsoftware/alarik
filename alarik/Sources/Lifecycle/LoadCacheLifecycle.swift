@@ -246,6 +246,7 @@ final class LoadCacheLifecycle: LifecycleHandler {
         await NotificationConfigCache.shared.removeBucket(bucketName)
         await ReplicationConfigCache.shared.removeBucket(bucketName)
         await BucketCORSCache.shared.removeBucket(bucketName)
+        await BucketObjectLockCache.shared.removeBucket(bucketName)
         await AccessKeyBucketMapCache.shared.removeAll(for: bucketName)
     }
 
@@ -282,6 +283,8 @@ final class LoadCacheLifecycle: LifecycleHandler {
             await ReplicationConfigCache.shared.setConfig(for: bucket.name, config: config)
         }
         await BucketCORSCache.shared.setConfig(for: bucket.name, config: corsConfig(for: bucket))
+        await BucketObjectLockCache.shared.setConfiguration(
+            for: bucket.name, configuration: bucket.objectLock)
     }
 
     /// Shared by the bulk load above and `CacheReloadDispatch`'s single-item reload, so the two

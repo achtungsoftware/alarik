@@ -56,7 +56,8 @@ struct ClusterReplicationServiceTests {
 
             let outcome = try await ClusterReplicationService.coordinateDelete(
                 app: app, bucketName: bucketName, key: key, versionId: nil,
-                versioningStatus: .disabled, peers: [])
+                versioningStatus: .disabled, peers: [],
+                removal: .delete(bypassGovernance: false))
 
             #expect(outcome.isDeleteMarker == false)
             #expect(outcome.versionId == nil)
@@ -72,7 +73,8 @@ struct ClusterReplicationServiceTests {
 
             let outcome = try await ClusterReplicationService.coordinateDelete(
                 app: app, bucketName: bucketName, key: key, versionId: nil,
-                versioningStatus: .enabled, peers: [])
+                versioningStatus: .enabled, peers: [],
+                removal: .delete(bypassGovernance: false))
 
             #expect(outcome.isDeleteMarker == true)
             #expect(outcome.versionId != nil)
@@ -94,7 +96,8 @@ struct ClusterReplicationServiceTests {
 
             let outcome = try await ClusterReplicationService.coordinateDelete(
                 app: app, bucketName: bucketName, key: key, versionId: versionId,
-                versioningStatus: .enabled, peers: [])
+                versioningStatus: .enabled, peers: [],
+                removal: .delete(bypassGovernance: false))
 
             #expect(outcome.isDeleteMarker == false)
             #expect(outcome.versionId == versionId)

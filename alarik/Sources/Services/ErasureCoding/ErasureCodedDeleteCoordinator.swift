@@ -120,9 +120,13 @@ enum ErasureCodedDeleteCoordinator {
     /// confirmed the target is erasure-coded somewhere in the responsible set
     /// (`targetIsErasureCoded`); the local removal is a no-op when this node happens to hold no
     /// shard (a peer does), and never touches a plain `.obj`.
+    ///
+    /// Object Lock: this node's shard is checked first and throws `ObjectLockedError` before
+    /// anything is removed or sent. Every peer checks its own shard as well and keeps it when
+    /// locked; such a refusal is thrown here too rather than queued for retry.
     static func removeVersion(
         app: Application, bucketName: String, key: String, versionId: String?,
-        responsible: [ClusterNodeInfo], selfNodeId: UUID
+        responsible: [ClusterNodeInfo], selfNodeId: UUID, removal: ObjectRemoval
     ) async throws {
         // The generation this delete removes, so a peer that gets it late - or from the outbox
         // after the key was re-created - does not take the new object with it. Only a
@@ -133,24 +137,39 @@ enum ErasureCodedDeleteCoordinator {
                 inShardDirectory: ErasureCodedObjectHandler.shardBasePath(
                     bucketName: bucketName, key: key, versionId: nil))?.objectMeta.etag
             : nil
-        ErasureCodedObjectHandler.removeShardDirectory(
-            bucketName: bucketName, key: key, versionId: versionId, unlessETagDiffersFrom: nil)
+        try await S3Service.offloadBlockingIO(app) {
+            _ = try ErasureCodedObjectHandler.removeShardDirectory(
+                bucketName: bucketName, key: key, versionId: versionId,
+                unlessETagDiffersFrom: nil, removal: removal)
+        }
 
         let peers = responsible.filter { $0.id != selfNodeId }
         guard !peers.isEmpty else { return }
 
+        var bypassGovernance = false
+        if case .delete(bypassGovernance: true) = removal { bypassGovernance = true }
+
         var delivered: Set<UUID> = []
-        await withTaskGroup(of: (id: UUID, ok: Bool).self) { group in
+        var refused: Set<UUID> = []
+        await withTaskGroup(of: (id: UUID, ok: Bool, refused: Bool).self) { group in
             for peer in peers {
                 group.addTask {
-                    let ok =
-                        (try? await ClusterReplicationClient.deleteShard(
+                    do {
+                        try await ClusterReplicationClient.deleteShard(
                             app: app, to: peer, bucketName: bucketName, key: key,
-                            versionId: versionId, expectedETag: expectedETag)) != nil
-                    return (peer.id, ok)
+                            versionId: versionId, expectedETag: expectedETag, removal: removal)
+                        return (peer.id, true, false)
+                    } catch is ObjectLockedError {
+                        return (peer.id, false, true)
+                    } catch {
+                        return (peer.id, false, false)
+                    }
                 }
             }
-            for await outcome in group where outcome.ok { delivered.insert(outcome.id) }
+            for await outcome in group {
+                if outcome.ok { delivered.insert(outcome.id) }
+                if outcome.refused { refused.insert(outcome.id) }
+            }
         }
 
         // A stray shard left behind after a failed peer delete is a storage leak, not a
@@ -158,15 +177,23 @@ enum ErasureCodedDeleteCoordinator {
         // durable retry via the same outbox every other shard delivery uses. `shardIndex: -1`:
         // deletes don't target a specific index (a node only ever holds the one it's currently
         // responsible for), so there's nothing meaningful to record there.
-        let undelivered = peers.filter { !delivered.contains($0.id) }
-        guard !undelivered.isEmpty else { return }
-        for peer in undelivered {
-            let task = ErasureCodedReplicationTask(
-                bucketName: bucketName, key: key, versionId: versionId, shardIndex: -1,
-                operation: .delete, targetNodeId: peer.id, reason: .write, expectedETag: expectedETag)
-            await OutboxMailbox.enqueue(
-                app: app, collection: OutboxCollections.erasureCodedReplicationTasks, row: task)
+        //
+        // A peer that refused is not retried: its shard is locked, and the delete as a whole is
+        // reported as refused below.
+        let undelivered = peers.filter { !delivered.contains($0.id) && !refused.contains($0.id) }
+        if !undelivered.isEmpty {
+            for peer in undelivered {
+                let task = ErasureCodedReplicationTask(
+                    bucketName: bucketName, key: key, versionId: versionId, shardIndex: -1,
+                    operation: .delete, targetNodeId: peer.id, reason: .write,
+                    expectedETag: expectedETag, bypassGovernance: bypassGovernance ? true : nil)
+                await OutboxMailbox.enqueue(
+                    app: app, collection: OutboxCollections.erasureCodedReplicationTasks, row: task)
+            }
+            ErasureCodedDispatcher.shared.wake()
         }
-        ErasureCodedDispatcher.shared.wake()
+        if !refused.isEmpty {
+            throw ObjectLockedError(bucketName: bucketName, key: key, versionId: versionId)
+        }
     }
 }

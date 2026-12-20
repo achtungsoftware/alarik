@@ -48,11 +48,13 @@ struct DeletedEntry: Encodable {
 
 struct DeleteErrorEntry: Encodable {
     let key: String
+    var versionId: String? = nil
     let code: String
     let message: String
 
     enum CodingKeys: String, CodingKey {
         case key = "Key"
+        case versionId = "VersionId"
         case code = "Code"
         case message = "Message"
     }

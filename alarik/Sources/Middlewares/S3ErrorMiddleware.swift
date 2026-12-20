@@ -93,6 +93,10 @@ struct S3ErrorMiddleware: Middleware {
                 "Not enough storage space is available to complete this request."
             )
         }
+        // A delete the storage layer refused - whichever handler it surfaced through.
+        if error is ObjectLockedError {
+            return (.forbidden, "AccessDenied", ObjectLockState.deniedMessage)
+        }
         let abort = error as? any AbortError
         let status = abort?.status ?? .internalServerError
         let reason = abort?.reason ?? ""

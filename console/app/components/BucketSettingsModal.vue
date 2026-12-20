@@ -120,14 +120,18 @@ async function save() {
                                 variant="subtle"
                                 :color="bucket.versioningStatus === 'Enabled' ? 'success' : 'neutral'"
                             />
+                            <UBadge v-if="bucket.objectLockEnabled" label="Object Lock" icon="i-lucide-lock" size="sm" variant="subtle" color="primary" />
                         </div>
                         <p class="text-xs text-muted">
                             Keep every version of an object on overwrite and delete. Turning it off later
                             <span class="font-medium">suspends</span> versioning - existing versions are retained, new
                             writes stop creating them.
                         </p>
+                        <p v-if="bucket.objectLockEnabled" class="text-xs text-muted">
+                            This bucket has Object Lock enabled, so versioning cannot be suspended.
+                        </p>
                     </div>
-                    <USwitch v-model="versioningEnabled" />
+                    <USwitch v-model="versioningEnabled" :disabled="bucket.objectLockEnabled" />
                 </div>
             </div>
         </template>

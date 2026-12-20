@@ -35,6 +35,26 @@ enum ClusterReplicationService {
     /// request open.
     static let synchronousTimeout: Duration = .seconds(10)
 
+    /// How one synchronous delivery attempt ended.
+    private enum Delivery {
+        case delivered
+        /// Slow, unreachable or failing - the outbox retries it.
+        case failed
+        /// The peer holds the version under an Object Lock that refuses this delete. An answer,
+        /// not a delivery problem: retrying it would only repeat the refusal.
+        case refusedLocked
+    }
+
+    /// Returns whether a peer refused a `.delete` because its copy is under Object Lock (always
+    /// `false` for a `.put`); the caller turns that into the client's `AccessDenied`.
+    /// `bypassGovernance` is the deleting client's, so each peer applies the same rule to its
+    /// own copy as the coordinator did to its.
+    ///
+    /// `awaitAllPeers` keeps listening past quorum until every peer has answered or failed. A
+    /// permanent version delete asks for it: a refusal that arrives after quorum would otherwise
+    /// go unheard, and the client would be told a version is gone that a replica still holds
+    /// locked. It costs a wait only while a peer is slow or unreachable.
+    @discardableResult
     static func replicateWrite(
         app: Application,
         bucketName: String,
@@ -42,9 +62,11 @@ enum ClusterReplicationService {
         versionId: String?,
         operation: ClusterReplicationTask.Operation,
         peers: [ClusterNodeInfo],
-        expectedETag: String? = nil
-    ) async {
-        guard !peers.isEmpty else { return }
+        expectedETag: String? = nil,
+        bypassGovernance: Bool = false,
+        awaitAllPeers: Bool = false
+    ) async -> Bool {
+        guard !peers.isEmpty else { return false }
 
         // -1: the coordinator's own local write (already done before this is called) counts as
         // one ack toward quorum, so only `quorumRemaining` more are needed from `peers`.
@@ -54,23 +76,30 @@ enum ClusterReplicationService {
             // cluster) - still fan out for eventual consistency, but never block the client on
             // it.
             await enqueueOutbox(app: app, nodes: peers, bucketName: bucketName, key: key,
-                versionId: versionId, operation: operation, expectedETag: expectedETag)
-            return
+                versionId: versionId, operation: operation, expectedETag: expectedETag,
+                bypassGovernance: bypassGovernance)
+            return false
         }
 
         var delivered: Set<UUID> = []
-        await withTaskGroup(of: (node: ClusterNodeInfo, delivered: Bool).self) { group in
+        var refused: Set<UUID> = []
+        await withTaskGroup(of: (node: ClusterNodeInfo, delivery: Delivery).self) { group in
             for node in peers {
                 group.addTask {
-                    let ok = await attemptImmediateDelivery(
+                    let delivery = await attemptImmediateDelivery(
                         app: app, node: node, bucketName: bucketName, key: key,
-                        versionId: versionId, operation: operation, expectedETag: expectedETag)
-                    return (node, ok)
+                        versionId: versionId, operation: operation, expectedETag: expectedETag,
+                        bypassGovernance: bypassGovernance)
+                    return (node, delivery)
                 }
             }
             for await outcome in group {
-                if outcome.delivered { delivered.insert(outcome.node.id) }
-                if delivered.count >= quorumRemaining { break }
+                switch outcome.delivery {
+                case .delivered: delivered.insert(outcome.node.id)
+                case .refusedLocked: refused.insert(outcome.node.id)
+                case .failed: break
+                }
+                if !awaitAllPeers, delivered.count >= quorumRemaining { break }
             }
             // Exiting here while some child tasks may still be in flight is safe: without an
             // explicit `group.cancelAll()`, Swift's TaskGroup does NOT cancel stragglers when
@@ -83,11 +112,13 @@ enum ClusterReplicationService {
             // this is idempotent).
         }
 
-        let undelivered = peers.filter { !delivered.contains($0.id) }
-        guard !undelivered.isEmpty else { return }
-        await enqueueOutbox(
-            app: app, nodes: undelivered, bucketName: bucketName, key: key, versionId: versionId,
-            operation: operation, expectedETag: expectedETag)
+        let undelivered = peers.filter { !delivered.contains($0.id) && !refused.contains($0.id) }
+        if !undelivered.isEmpty {
+            await enqueueOutbox(
+                app: app, nodes: undelivered, bucketName: bucketName, key: key, versionId: versionId,
+                operation: operation, expectedETag: expectedETag, bypassGovernance: bypassGovernance)
+        }
+        return !refused.isEmpty
     }
 
     /// Runs a local delete then replicates the outcome to `peers` - the sequence
@@ -98,10 +129,19 @@ enum ClusterReplicationService {
     /// removed bytes outright: a freshly minted marker replicates as `.put`, so every peer writes
     /// the exact same marker id this node just minted rather than each minting its own; a true
     /// byte-removal replicates as `.delete`.
+    ///
+    /// Object Lock: `removal` is checked against this node's own copy first, in the same key
+    /// lock that removes it, and throws `ObjectLockedError` before anything is touched or sent.
+    /// Each peer then checks its own copy the same way, and a refusal from one of them is
+    /// thrown as well - which is what keeps a locked version alive when this node's copy is
+    /// missing or behind (a node that just took over the key). Marker creation is never refused.
     static func coordinateDelete(
         app: Application, bucketName: String, key: String, versionId: String?,
-        versioningStatus: VersioningStatus, peers: [ClusterNodeInfo]
+        versioningStatus: VersioningStatus, peers: [ClusterNodeInfo], removal: ObjectRemoval
     ) async throws -> S3Service.ObjectDeleteOutcome {
+        var bypassGovernance = false
+        if case .delete(bypassGovernance: true) = removal { bypassGovernance = true }
+
         let ecPlacement = await ErasureCodedDeleteCoordinator.ecPlacement(
             app: app, bucketName: bucketName, key: key)
 
@@ -128,7 +168,7 @@ enum ClusterReplicationService {
             }
             return try await ClusterReplicationClient.deleteObject(
                 app: app, to: rank0, bucketName: bucketName, key: key, versionId: nil,
-                coordinate: true)
+                coordinate: true, removal: removal)
         }
 
         // Removing existing bytes (a specific version, or the plain non-versioned path) - detect
@@ -142,7 +182,8 @@ enum ClusterReplicationService {
         {
             try await ErasureCodedDeleteCoordinator.removeVersion(
                 app: app, bucketName: bucketName, key: key, versionId: versionId,
-                responsible: placement.responsible, selfNodeId: placement.selfNodeId)
+                responsible: placement.responsible, selfNodeId: placement.selfNodeId,
+                removal: removal)
             return S3Service.ObjectDeleteOutcome(versionId: versionId, isDeleteMarker: false)
         }
 
@@ -156,7 +197,7 @@ enum ClusterReplicationService {
                 : nil
             let outcome = try S3Service.deleteObject(
                 bucketName: bucketName, key: key, versionId: versionId,
-                versioningStatus: versioningStatus)
+                versioningStatus: versioningStatus, removal: removal)
             return (outcome, expectedETag)
         }
         if outcome.isDeleteMarker {
@@ -164,9 +205,13 @@ enum ClusterReplicationService {
                 app: app, bucketName: bucketName, key: key, versionId: outcome.versionId,
                 operation: .put, peers: peers)
         } else {
-            await replicateWrite(
+            let refusedByPeer = await replicateWrite(
                 app: app, bucketName: bucketName, key: key, versionId: versionId,
-                operation: .delete, peers: peers, expectedETag: expectedETag)
+                operation: .delete, peers: peers, expectedETag: expectedETag,
+                bypassGovernance: bypassGovernance, awaitAllPeers: versionId != nil)
+            if refusedByPeer {
+                throw ObjectLockedError(bucketName: bucketName, key: key, versionId: versionId)
+            }
         }
         return outcome
     }
@@ -232,10 +277,10 @@ enum ClusterReplicationService {
         await withTaskGroup(of: (node: ClusterNodeInfo, delivered: Bool).self) { group in
             for node in responsible {
                 group.addTask {
-                    let ok = await attemptImmediateDelivery(
+                    let delivery = await attemptImmediateDelivery(
                         app: app, node: node, bucketName: bucketName, key: key,
                         versionId: versionId, operation: .put)
-                    return (node, ok)
+                    return (node, delivery == .delivered)
                 }
             }
             for await outcome in group {
@@ -261,43 +306,65 @@ enum ClusterReplicationService {
     /// console's folder/prefix delete - any handler that already authenticated the caller once
     /// for a whole batch/request and needs to delete a key it may not itself be responsible for,
     /// without requiring a second per-key client signature.
+    ///
+    /// `bypassGovernance` defaults to off: the console, lifecycle and bucket deletion never
+    /// override a retention, only an S3 client that asks for it does.
     static func deleteObjectClusterWide(
         req: Request, bucketName: String, key: String, versionId: String?,
-        versioningStatus: VersioningStatus
+        versioningStatus: VersioningStatus, bypassGovernance: Bool = false
     ) async throws -> S3Service.ObjectDeleteOutcome {
+        let removal = ObjectRemoval.delete(bypassGovernance: bypassGovernance)
         let (isLocal, peers, responsible) = await ObjectRoutingService.coordinationTarget(
             req: req, bucketName: bucketName, key: key)
-
-        if isLocal {
-            return try await coordinateDelete(
+        let coordinateLocally = {
+            try await coordinateDelete(
                 app: req.application, bucketName: bucketName, key: key, versionId: versionId,
-                versioningStatus: versioningStatus, peers: peers)
+                versioningStatus: versioningStatus, peers: peers, removal: removal)
+        }
+
+        // Removing a version is coordinated by the key's primary whenever it can be reached:
+        // Object Lock changes are coordinated there too (`S3Controller.handleObjectPut`), so
+        // its copy carries the newest lock state and its answer is the authoritative one.
+        // Another responsible node only steps in when the primary does not answer - safe,
+        // since every node still checks its own copy before giving it up.
+        let selfNodeId = req.application.storage[ClusterConfigurationKey.self]?.nodeId
+        let isPrimary = responsible.isEmpty || responsible.first?.id == selfNodeId
+        if isLocal, versionId == nil || isPrimary {
+            return try await coordinateLocally()
         }
 
         var lastError: any Error = ClusterProxyError.objectNotFound
-        for node in responsible {
+        for node in isLocal ? Array(responsible.prefix(1)) : responsible {
             do {
                 return try await ClusterReplicationClient.deleteObject(
                     app: req.application, to: node, bucketName: bucketName, key: key,
-                    versionId: versionId, coordinate: true)
+                    versionId: versionId, coordinate: true, removal: removal)
+            } catch let locked as ObjectLockedError {
+                // The version is locked: that is the answer. Asking the next node to coordinate
+                // instead would be shopping for one that has not heard of the lock yet.
+                throw locked
             } catch {
                 lastError = error
                 continue
             }
+        }
+        if isLocal {
+            return try await coordinateLocally()
         }
         throw lastError
     }
 
     private static func enqueueOutbox(
         app: Application, nodes: [ClusterNodeInfo], bucketName: String, key: String,
-        versionId: String?, operation: ClusterReplicationTask.Operation, expectedETag: String? = nil
+        versionId: String?, operation: ClusterReplicationTask.Operation, expectedETag: String? = nil,
+        bypassGovernance: Bool = false
     ) async {
         guard let selfNodeId = app.storage[ClusterConfigurationKey.self]?.nodeId else { return }
         for node in nodes {
             let task = ClusterReplicationTask(
                 bucketName: bucketName, key: key, versionId: versionId, operation: operation,
                 targetNodeId: node.id, reason: .write, ownerNodeId: selfNodeId,
-                expectedETag: expectedETag)
+                expectedETag: expectedETag, bypassGovernance: bypassGovernance ? true : nil)
             await OutboxMailbox.enqueue(
                 app: app, collection: OutboxCollections.clusterReplicationTasks, row: task)
         }
@@ -306,8 +373,9 @@ enum ClusterReplicationService {
 
     private static func attemptImmediateDelivery(
         app: Application, node: ClusterNodeInfo, bucketName: String, key: String,
-        versionId: String?, operation: ClusterReplicationTask.Operation, expectedETag: String? = nil
-    ) async -> Bool {
+        versionId: String?, operation: ClusterReplicationTask.Operation, expectedETag: String? = nil,
+        bypassGovernance: Bool = false
+    ) async -> Delivery {
         do {
             try await withTimeout(synchronousTimeout) {
                 switch operation {
@@ -318,15 +386,21 @@ enum ClusterReplicationService {
                 case .delete:
                     try await ClusterReplicationClient.deleteObject(
                         app: app, to: node, bucketName: bucketName, key: key,
-                        versionId: versionId, expectedETag: expectedETag)
+                        versionId: versionId, expectedETag: expectedETag,
+                        removal: .delete(bypassGovernance: bypassGovernance))
                 }
             }
-            return true
+            return .delivered
+        } catch is ObjectLockedError {
+            app.logger.notice(
+                "Node \(node.id) refused to delete version \(versionId ?? "null") of '\(key)': its copy is protected by Object Lock"
+            )
+            return .refusedLocked
         } catch {
             app.logger.warning(
                 "Synchronous cluster replication of '\(key)' to node \(node.id) failed or timed out - falling back to async retry: \(error)"
             )
-            return false
+            return .failed
         }
     }
 

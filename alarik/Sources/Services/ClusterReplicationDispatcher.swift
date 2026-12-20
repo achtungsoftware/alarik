@@ -63,9 +63,17 @@ enum ClusterReplicationDispatcher {
                 case .delete:
                     try await ClusterReplicationClient.deleteObject(
                         app: app, to: node, bucketName: row.bucketName, key: row.key,
-                        versionId: row.versionId, expectedETag: row.expectedETag)
+                        versionId: row.versionId, expectedETag: row.expectedETag,
+                        removal: row.removal)
                 }
                 return .success
+            } catch is ObjectLockedError {
+                // The target answered: its copy is under Object Lock and stays. Retrying would
+                // only ask again, so the delete ends here for that node.
+                app.logger.notice(
+                    "Dropping queued delete of version \(row.versionId ?? "null") of '\(row.key)' for node \(row.targetNodeId): protected by Object Lock there"
+                )
+                return .drop
             } catch {
                 return .failure(error)
             }

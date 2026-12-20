@@ -196,6 +196,14 @@ struct InternalObjectController: RouteCollection, ConsoleBucketRoutes {
         // Get bucket versioning status from cache
         let versioningStatus = await BucketVersioningCache.shared.resolvedStatus(app: req.application, bucket: bucketName)
 
+        // A console upload is a new version like any other, so the bucket's default retention
+        // applies to it too.
+        meta.lock = ObjectLockState.forNewObject(
+            request: nil,
+            bucket: try await ObjectLockService.configuration(
+                app: req.application, bucketName: bucketName, requestId: req.id),
+            createdAt: meta.updatedAt)
+
         // Write object with versioning support - real blocking file IO, offloaded to the
         // blocking-IO thread pool rather than tying up the async executor. Small uploads arrive
         // in memory and take the direct write; large ones were spooled to disk and are copied
@@ -262,11 +270,13 @@ struct InternalObjectController: RouteCollection, ConsoleBucketRoutes {
             // (a local-only delete - the responsible nodes keep theirs). If quorum wasn't
             // reached synchronously it's kept as the sole durability backstop until the outbox
             // catches the responsible nodes up; a later rebalance walk reclaims it then.
+            // `.relocation`: the version lives on where it belongs, so a default retention it
+            // was just given does not hold this stray copy here.
             if reachedQuorum {
                 try? await S3Service.offloadBlockingIO(req) {
                     _ = try? S3Service.deleteObject(
                         bucketName: bucketName, key: keyPath, versionId: nil,
-                        versioningStatus: .disabled)
+                        versioningStatus: .disabled, removal: .relocation)
                 }
             }
         }
@@ -521,6 +531,10 @@ struct InternalObjectController: RouteCollection, ConsoleBucketRoutes {
             var keyMarker: String? = nil
             var versionIdMarker: String? = nil
             var failedKeys = 0
+            // Versions under Object Lock stay, whatever the console asks: a folder delete is
+            // not a way around a retention. Counted apart from failures, so the user is told
+            // why they are still there rather than to retry.
+            var lockedVersions = 0
             repeat {
                 let (versions, deleteMarkers, _, isTruncated, nextKeyMarker, nextVersionIdMarker) =
                     try await ClusterListingService.listAllVersions(
@@ -542,6 +556,9 @@ struct InternalObjectController: RouteCollection, ConsoleBucketRoutes {
                         _ = try await ClusterReplicationService.deleteObjectClusterWide(
                             req: req, bucketName: bucketName, key: object.key,
                             versionId: targetVersionId, versioningStatus: .disabled)
+                    } catch is ObjectLockedError {
+                        lockedVersions += 1
+                        continue
                     } catch {
                         failedKeys += 1
                         req.logger.warning(
@@ -572,6 +589,13 @@ struct InternalObjectController: RouteCollection, ConsoleBucketRoutes {
                     .internalServerError,
                     reason:
                         "Failed to delete \(failedKeys) object(s) under the prefix; some may remain. Please retry."
+                )
+            }
+            if lockedVersions > 0 {
+                throw Abort(
+                    .forbidden,
+                    reason:
+                        "\(lockedVersions) version(s) under the prefix are protected by Object Lock and were kept."
                 )
             }
             // The per-key deletes prune their own parents, but a folder that was already empty

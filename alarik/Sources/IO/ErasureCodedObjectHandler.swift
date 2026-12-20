@@ -191,14 +191,17 @@ enum ErasureCodedObjectHandler {
     /// (checksum + payload) across byte-for-byte unchanged - the EC counterpart of
     /// `ObjectFileHandler.rewriteMetadata`, same "never touch the payload" cost profile. Returns
     /// the updated header so the caller (a cluster fan-out) doesn't need to re-read it.
+    /// A throwing `transform` leaves the shard untouched. Callers hold `ObjectKeyLock` for the
+    /// key, as `removeShardDirectory` does, so a rewrite and a delete of one version never
+    /// interleave.
     static func rewriteShardMetadata(
-        at path: String, transform: (inout ObjectMeta) -> Void
+        at path: String, transform: (inout ObjectMeta) throws -> Void
     ) throws -> ErasureCodedShardHeader {
         let reader = try ErasureCodedShardReader(path: path)
         defer { reader.close() }
 
         var updatedMeta = reader.header.objectMeta
-        transform(&updatedMeta)
+        try transform(&updatedMeta)
         let updatedHeader = ErasureCodedShardHeader(
             shardIndex: reader.header.shardIndex, dataShards: reader.header.dataShards,
             parityShards: reader.header.parityShards, stripeUnitSize: reader.header.stripeUnitSize,
@@ -253,23 +256,36 @@ enum ErasureCodedObjectHandler {
     /// the directory stays when the shard it holds belongs to another generation: the key was
     /// re-created after the delete was issued, and that object is not the one being deleted.
     /// Returns whether anything was removed.
+    ///
+    /// Throws `ObjectLockedError`, removing nothing, when the shard's header carries an Object
+    /// Lock that refuses `removal`. Every shard holder checks its own header, so the version
+    /// stays decodable for as long as `k` holders know of the lock - whatever the node that
+    /// coordinated the delete believed.
     @discardableResult
     static func removeShardDirectory(
-        bucketName: String, key: String, versionId: String?, unlessETagDiffersFrom expectedETag: String?
-    ) -> Bool {
-        let directory = shardBasePath(bucketName: bucketName, key: key, versionId: versionId)
-        guard FileManager.default.fileExists(atPath: directory) else { return false }
-        if let expectedETag,
-            let header = anyLocalShardHeader(inShardDirectory: directory),
-            header.objectMeta.etag != expectedETag
-        {
-            return false
+        bucketName: String, key: String, versionId: String?,
+        unlessETagDiffersFrom expectedETag: String?, removal: ObjectRemoval
+    ) throws -> Bool {
+        try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
+            let directory = shardBasePath(bucketName: bucketName, key: key, versionId: versionId)
+            guard FileManager.default.fileExists(atPath: directory) else { return false }
+            // One header read answers both questions; a relocation without an expected ETag
+            // asks neither.
+            let header: ErasureCodedShardHeader? =
+                expectedETag != nil || removal != .relocation
+                ? anyLocalShardHeader(inShardDirectory: directory) : nil
+            if let expectedETag, let header, header.objectMeta.etag != expectedETag {
+                return false
+            }
+            if removal.isRefused(by: header?.objectMeta.lock) {
+                throw ObjectLockedError(bucketName: bucketName, key: key, versionId: versionId)
+            }
+            try? FileManager.default.removeItem(atPath: directory)
+            StorageStatsService.shared.noteChange(bucketName: bucketName)
+            // Don't leave the key's folder behind as a phantom.
+            ObjectFileHandler.pruneEmptyParentDirectories(forKey: key, bucketName: bucketName)
+            return true
         }
-        try? FileManager.default.removeItem(atPath: directory)
-        StorageStatsService.shared.noteChange(bucketName: bucketName)
-        // Don't leave the key's folder behind as a phantom.
-        ObjectFileHandler.pruneEmptyParentDirectories(forKey: key, bucketName: bucketName)
-        return true
     }
 
     /// Removes just the one `staleShardIndex` shard file (not the whole `.ecshards` directory),

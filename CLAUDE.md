@@ -84,6 +84,12 @@ Opt-in: a node clusters only when both `CLUSTER_NODE_ADDRESS` and `CLUSTER_SECRE
 
 `/api/v1/objects` is a cursor page (`CursorPage`: `items`, `nextMarker`, `isTruncated`) built by `ConsoleObjectListing` on the storage layer's own marker pagination — never an offset over a full listing, so a page costs what it returns regardless of bucket size (#27). Items are in S3 order; the console groups folders per page. Bucket/folder size figures go through `StorageStatsService`: cached for `Constants.storageStatsCacheTTL`, coalesced per key, and the directory walks run through a process-wide `AsyncSemaphore` on the blocking-IO pool (#28). Add any new "walk the tree for a number" there, not as a bare `BucketHandler.calculateStats` call.
 
+### Object Lock
+
+A version's lock (`ObjectLockState`: retention + legal hold) lives in its `ObjectMeta`, so in every replica and every EC shard header. It is enforced where bytes are removed, not in the handlers: every storage-level removal names an `ObjectRemoval` - `.delete(bypassGovernance:)` is refused with `ObjectLockedError` while the version is locked, `.relocation` (rebalance reclaim, rollback of an unacknowledged write) never is. A new delete path therefore cannot skip the check by omission; pick the case deliberately. The check and the removal share one `ObjectKeyLock` critical section with metadata rewrites, so a delete cannot race a retention being set.
+
+In a cluster each node checks its own copy and answers a peer `423` on refusal (surfaced to the client as 403, never retried through the outbox). `PutObjectRetention`/`PutObjectLegalHold` and permanent version deletes pin to rank-0; replicas that disagree converge through `ObjectLockState.merged` (later change wins, but a running compliance retention is a floor). The bucket's `ObjectLockConfiguration` (its presence *is* "enabled") is only consulted on the write path, for the default retention - and that lookup fails closed (`ObjectLockService.configuration`).
+
 ### Caching
 
 `Sources/Cache/*` are process-wide singletons holding hot control-plane lookups (access key → secret/user/buckets, bucket policy, versioning, cluster nodes). Mutations broadcast through `CacheInvalidationService` over the inter-node protocol; a periodic full reload bounds staleness from a dropped broadcast. `CacheMissLedger` keeps bogus-key lookups from becoming cluster-wide reads.

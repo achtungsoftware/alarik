@@ -60,6 +60,10 @@ final class Bucket: Content, @unchecked Sendable, MetadataRecord {
     /// Remote replication targets + rules, or nil if none configured.
     var replicationConfig: ReplicationConfiguration?
 
+    /// Object Lock configuration, or nil when Object Lock is not enabled. Once set it is never
+    /// removed, and versioning stays `Enabled` for as long as the bucket exists.
+    var objectLock: ObjectLockConfiguration?
+
     init(id: UUID = UUID(), name: String, userId: UUID) {
         self.id = id
         self.name = name
@@ -112,7 +116,8 @@ final class Bucket: Content, @unchecked Sendable, MetadataRecord {
             name: self.name,
             creationDate: self.creationDate,
             versioningStatus: self.versioningStatus,
-            policy: self.policy
+            policy: self.policy,
+            objectLockEnabled: self.objectLock != nil
         )
     }
 
@@ -142,6 +147,8 @@ extension Bucket {
     struct Create: Content {
         var name: String
         var versioningEnabled: Bool
+        /// Creates the bucket with Object Lock, which also enables versioning.
+        var objectLockEnabled: Bool?
     }
 
     struct ResponseDTO: Content {
@@ -154,6 +161,7 @@ extension Bucket {
         /// can reflect reality - without it the UI cannot tell an unset policy from one it simply
         /// wasn't told about, and silently offers to overwrite the real one.
         var policy: String?
+        var objectLockEnabled: Bool?
     }
 }
 

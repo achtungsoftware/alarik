@@ -57,6 +57,11 @@ struct ObjectMeta: Codable {
     /// bouncing every version back and forth forever. Reported as `x-amz-replication-status`.
     var replicationStatus: String?
 
+    /// Object Lock retention and legal hold of this version, or nil when it never had either.
+    /// Optional for the same backward-compat reason as `tags`. Enforced where bytes are removed
+    /// (`ObjectRemoval`), so every delete path answers to it.
+    var lock: ObjectLockState?
+
     init(
         bucketName: String,
         key: String,
@@ -72,7 +77,8 @@ struct ObjectMeta: Codable {
         checksum: ObjectChecksum? = nil,
         parts: [ObjectPart]? = nil,
         httpHeaders: [String: String]? = nil,
-        replicationStatus: String? = nil
+        replicationStatus: String? = nil,
+        lock: ObjectLockState? = nil
     ) {
         self.bucketName = bucketName
         self.key = key
@@ -89,6 +95,7 @@ struct ObjectMeta: Codable {
         self.parts = parts
         self.httpHeaders = httpHeaders
         self.replicationStatus = replicationStatus
+        self.lock = lock
     }
 
     /// Generates a new version ID (UUID without dashes)
@@ -217,6 +224,10 @@ extension ObjectMeta {
         var versionId: String?
         var isLatest: Bool?
         var isDeleteMarker: Bool?
+        /// Object Lock state of this version, absent when it has none.
+        var retentionMode: String?
+        var retainUntil: Date?
+        var legalHold: Bool?
 
         init(from meta: ObjectMeta) {
             self.key = meta.key
@@ -228,6 +239,9 @@ extension ObjectMeta {
             self.versionId = meta.versionId
             self.isLatest = meta.isLatest
             self.isDeleteMarker = meta.isDeleteMarker
+            self.retentionMode = meta.lock?.retention?.mode.rawValue
+            self.retainUntil = meta.lock?.retention?.retainUntil
+            self.legalHold = meta.lock?.legalHold
         }
 
         init(folderKey: String) {

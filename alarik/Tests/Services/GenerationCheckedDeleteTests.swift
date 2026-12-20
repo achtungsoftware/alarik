@@ -39,16 +39,20 @@ struct GenerationCheckedDeleteTests {
         // The object was deleted and re-created with new content before the delete arrives.
         try ObjectFileHandler.write(metadata: meta(bucket, "k", etag: "new"), data: Data("x".utf8), to: path)
         let skipped = try S3Service.deleteObject(
-            bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled, expectedETag: "old")
+            bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled, expectedETag: "old",
+            removal: .delete(bypassGovernance: false))
         #expect(skipped.versionId == nil && !skipped.isDeleteMarker)
         #expect(FileManager.default.fileExists(atPath: path))
 
         // The generation it names, or no expectation at all, removes the object.
         _ = try S3Service.deleteObject(
-            bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled, expectedETag: "new")
+            bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled, expectedETag: "new",
+            removal: .delete(bypassGovernance: false))
         #expect(!FileManager.default.fileExists(atPath: path))
         try ObjectFileHandler.write(metadata: meta(bucket, "k", etag: "again"), data: Data("x".utf8), to: path)
-        _ = try S3Service.deleteObject(bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled)
+        _ = try S3Service.deleteObject(
+            bucketName: bucket, key: "k", versionId: nil, versioningStatus: .disabled,
+            removal: .delete(bypassGovernance: false))
         #expect(!FileManager.default.fileExists(atPath: path))
     }
 
@@ -70,16 +74,19 @@ struct GenerationCheckedDeleteTests {
         try writeShard(etag: "new")
 
         #expect(
-            !ErasureCodedObjectHandler.removeShardDirectory(
-                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: "old"))
+            try !ErasureCodedObjectHandler.removeShardDirectory(
+                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: "old",
+                removal: .delete(bypassGovernance: false)))
         #expect(FileManager.default.fileExists(atPath: shardPath))
         #expect(
-            ErasureCodedObjectHandler.removeShardDirectory(
-                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: "new"))
+            try ErasureCodedObjectHandler.removeShardDirectory(
+                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: "new",
+                removal: .delete(bypassGovernance: false)))
         #expect(!FileManager.default.fileExists(atPath: shardPath))
         // Nothing there: nothing removed, no error.
         #expect(
-            !ErasureCodedObjectHandler.removeShardDirectory(
-                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: nil))
+            try !ErasureCodedObjectHandler.removeShardDirectory(
+                bucketName: bucket, key: "k", versionId: nil, unlessETagDiffersFrom: nil,
+                removal: .delete(bypassGovernance: false)))
     }
 }

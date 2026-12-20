@@ -458,9 +458,18 @@ struct InternalClusterErasureCodedController: RouteCollection {
             throw Abort(.badRequest, reason: "Missing bucket/key query parameters")
         }
         let versionId = req.query[String.self, at: "versionId"]
-        ErasureCodedObjectHandler.removeShardDirectory(
-            bucketName: bucketName, key: key, versionId: versionId,
-            unlessETagDiffersFrom: req.query[String.self, at: "etag"])
+        let expectedETag = req.query[String.self, at: "etag"]
+        let removal = ObjectRemoval(internalQueryOf: req)
+        do {
+            try await req.application.threadPool.runIfActive {
+                _ = try ErasureCodedObjectHandler.removeShardDirectory(
+                    bucketName: bucketName, key: key, versionId: versionId,
+                    unlessETagDiffersFrom: expectedETag, removal: removal)
+            }
+        } catch is ObjectLockedError {
+            // See `InternalClusterObjectController.handleDelete`.
+            throw Abort(ObjectLockedError.peerStatus, reason: "Protected by Object Lock")
+        }
         return .ok
     }
 
@@ -487,10 +496,19 @@ struct InternalClusterErasureCodedController: RouteCollection {
         }
 
         try await req.application.threadPool.runIfActive {
-            for index in indices {
-                let path = ErasureCodedObjectHandler.shardPath(
-                    bucketName: bucketName, key: key, versionId: versionId, shardIndex: index)
-                _ = try ErasureCodedObjectHandler.rewriteShardMetadata(at: path) { $0 = newMeta }
+            try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
+                for index in indices {
+                    let path = ErasureCodedObjectHandler.shardPath(
+                        bucketName: bucketName, key: key, versionId: versionId, shardIndex: index)
+                    // Everything as sent, except the Object Lock state, which is merged with
+                    // what this shard already carries - see `handlePush` in
+                    // `InternalClusterObjectController` for why a patch must not lift a lock.
+                    _ = try ErasureCodedObjectHandler.rewriteShardMetadata(at: path) { held in
+                        var patched = newMeta
+                        patched.lock = ObjectLockState.merged(held.lock, newMeta.lock)
+                        held = patched
+                    }
+                }
             }
         }
         return .ok

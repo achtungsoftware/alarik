@@ -112,6 +112,8 @@ declare global {
         name: string;
         creationDate: string;
         versioningStatus: string;
+        // S3 Object Lock. Once on it stays on, and versioning with it.
+        objectLockEnabled?: boolean;
         policy?: string;
         // Only present on the admin bucket list (GET /api/v1/admin/buckets) - the regular
         // per-user bucket list never returns ownership info.
@@ -168,6 +170,10 @@ declare global {
         versionId?: string;
         isLatest?: boolean;
         isDeleteMarker?: boolean;
+        // S3 Object Lock state of this version, when it has one.
+        retentionMode?: "GOVERNANCE" | "COMPLIANCE";
+        retainUntil?: string;
+        legalHold?: boolean;
     }
 
     export interface AccessKey {

@@ -295,7 +295,7 @@ enum ErasureCodedShardGatherer {
                 return reader.header
             }
         }
-        guard let headers, let reference = headers.first?.objectMeta,
+        guard let headers, var reference = headers.first?.objectMeta,
             headers.allSatisfy({
                 $0.objectMeta.etag == reference.etag && $0.objectMeta.size == reference.size
             })
@@ -303,6 +303,11 @@ enum ErasureCodedShardGatherer {
             discard()
             return nil
         }
+        // Shard headers of one version can disagree on its Object Lock state: a change reaches
+        // each holder separately, and one may have missed it. The version is described by the
+        // newest state any gathered shard carries - which is also what a shard rebuilt from
+        // these survivors is given, so a repair spreads the lock instead of losing it.
+        reference.lock = headers.reduce(nil) { ObjectLockState.merged($0, $1.objectMeta.lock) }
 
         return GatheredShards(
             shards: gathered, meta: reference, heldIndices: allHeldIndices,

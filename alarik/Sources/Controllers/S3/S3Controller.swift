@@ -45,7 +45,7 @@ struct S3Controller: RouteCollection {
     /// Fetches a bucket by name or throws the standard `NoSuchBucket` error - the same
     /// 404 shape needed by every bucket subresource handler (policy/tagging/lifecycle/public
     /// access block) once authentication has already established the caller may act on it.
-    private func fetchBucket(req: Request, bucketName: String) async throws -> Bucket {
+    func fetchBucket(req: Request, bucketName: String) async throws -> Bucket {
         guard let bucket = try await Bucket.find(app: req.application, name: bucketName) else {
             throw S3Error(
                 status: .notFound, code: "NoSuchBucket",
@@ -188,7 +188,7 @@ struct S3Controller: RouteCollection {
     /// answer (no local write, so no `peers` to carry forward for replication) - HEAD, tagging
     /// GET, plain object GET, and (with `requirePrimary: true`) ListParts. Returns the forwarded
     /// response when this node isn't responsible for `key`; `nil` means serve locally.
-    private func forwardIfNeeded(
+    func forwardIfNeeded(
         req: Request, bucketName: String, key: String, requirePrimary: Bool = false
     ) async throws
         -> Response?
@@ -341,7 +341,7 @@ struct S3Controller: RouteCollection {
         // Check for versionId query parameter
         let versionId = req.query[String.self, at: "versionId"]
 
-        _ = try await S3Service.authenticateOrAuthorizePublic(
+        let authInfo = try await S3Service.authenticateOrAuthorizePublic(
             req: req, bucketName: bucketName,
             action: versionId != nil ? .getObjectVersion : .getObject, key: keyPath)
 
@@ -388,6 +388,8 @@ struct S3Controller: RouteCollection {
                 name: S3Service.partsCountHeader, value: String(partSelection.partsCount))
         }
         S3Service.addChecksumHeadersIfRequested(req: req, meta: meta, to: response)
+        await ObjectLockService.addLockHeaders(
+            to: response, meta: meta, req: req, bucketName: bucketName, authInfo: authInfo)
         return response
     }
 
@@ -438,6 +440,11 @@ struct S3Controller: RouteCollection {
         // Handle PUT ?cors
         if queryNames.contains("cors") {
             return try await handleCORSPut(req: req, bucketName: bucketName)
+        }
+
+        // Handle PUT ?object-lock
+        if queryNames.contains("object-lock") {
+            return try await handleObjectLockConfigurationPut(req: req, bucketName: bucketName)
         }
 
         // PUT ?notification - Alarik's webhook rules target http(s) URLs, not the SNS/SQS/Lambda
@@ -501,8 +508,13 @@ struct S3Controller: RouteCollection {
             )
         }
 
+        // `x-amz-bucket-object-lock-enabled: true` creates the bucket with Object Lock on, which
+        // turns versioning on with it (verified against the CreateBucket API reference).
+        let objectLockEnabled =
+            req.headers.first(name: "x-amz-bucket-object-lock-enabled")?.lowercased() == "true"
         try await BucketService.create(
-            app: req.application, bucketName: bucketName, userId: key.userId)
+            app: req.application, bucketName: bucketName, userId: key.userId,
+            objectLockEnabled: objectLockEnabled)
 
         let response = S3Service.buildStandardResponse(status: .ok, requestId: req.id)
         response.headers.replaceOrAdd(name: "Location", value: "/\(bucketName)")
@@ -533,6 +545,17 @@ struct S3Controller: RouteCollection {
                 status: .badRequest, code: "MalformedXML",
                 message:
                     "The XML you provided was not well-formed or did not validate against our published schema.",
+                requestId: req.id)
+        }
+
+        // Object Lock protects versions, and a suspended bucket overwrites its "null" version
+        // in place - so versioning stays on for as long as the lock does, which is for good
+        // (verified against the Object Lock user guide).
+        if newStatus == .suspended, bucket.objectLock != nil {
+            throw S3Error(
+                status: .conflict, code: "InvalidBucketState",
+                message:
+                    "An Object Lock configuration is present on this bucket, so the versioning state cannot be changed.",
                 requestId: req.id)
         }
 
@@ -891,8 +914,15 @@ struct S3Controller: RouteCollection {
         let partNumberStr = req.query[String.self, at: "partNumber"]
         let uploadIdParam = req.query[String.self, at: "uploadId"]
         let isUploadPart = partNumberStr != nil && uploadIdParam != nil
-        let hasTaggingParam =
-            S3Service.queryParameterNames(from: req.url.query ?? "").contains("tagging")
+        let queryNames = S3Service.queryParameterNames(from: req.url.query ?? "")
+        let hasTaggingParam = queryNames.contains("tagging")
+        // PUT ?retention / ?legal-hold change the lock of an existing version in place. They
+        // run on the key's primary only: one node deciding every change under its key lock is
+        // what makes "may this retention be shortened" a check against the latest state rather
+        // than against whichever replica the request happened to land on.
+        let isRetentionPut = queryNames.contains("retention")
+        let isLegalHoldPut = queryNames.contains("legal-hold")
+        let isLockPut = !isUploadPart && (isRetentionPut || isLegalHoldPut)
 
         // A plain, single-shot PUT or CopyObject destination (no upload-part/tagging) is
         // erasure-coded end to end - routed independently of the rest of this handler's dispatch
@@ -900,7 +930,7 @@ struct S3Controller: RouteCollection {
         // the top-3 `routeForWrite` path the other branches below still use. UploadPart/tagging
         // PUT remain on plain 3x replication for now (multipart's own EC integration is
         // separate, larger work).
-        let usesECDestinationRouting = !isUploadPart && !hasTaggingParam
+        let usesECDestinationRouting = !isUploadPart && !hasTaggingParam && !isLockPut
 
         // UploadPart/UploadPartCopy must pin to the exact node coordinating this upload's
         // Create, not "any responsible node" - see multipartRoutingDecision's doc comment.
@@ -919,7 +949,8 @@ struct S3Controller: RouteCollection {
             }
         } else {
             switch try await ObjectRoutingService.routeForWrite(
-                req: req, bucketName: bucketName, key: keyPath, requirePrimary: isUploadPart)
+                req: req, bucketName: bucketName, key: keyPath,
+                requirePrimary: isUploadPart || isLockPut)
             {
             case .local(let localPeers):
                 peers = localPeers
@@ -958,9 +989,17 @@ struct S3Controller: RouteCollection {
             )
         }
 
+        if isLockPut {
+            return isRetentionPut
+                ? try await handleObjectRetentionPut(
+                    req: req, bucketName: bucketName, key: keyPath, peers: peers)
+                : try await handleObjectLegalHoldPut(
+                    req: req, bucketName: bucketName, key: keyPath, peers: peers)
+        }
+
         // PUT ?tagging - set the tag-set of an existing object/version, distinct from a plain
         // body PUT
-        if S3Service.queryParameterNames(from: req.url.query ?? "").contains("tagging") {
+        if hasTaggingParam {
             return try await handleObjectTaggingPut(
                 req: req, bucketName: bucketName, key: keyPath, peers: peers)
         }
@@ -1006,6 +1045,11 @@ struct S3Controller: RouteCollection {
             try S3Service.validateConditionalPutHeaders(req: req, existingMeta: existing)
         }
 
+        // Object Lock headers and the bucket's default retention, settled before the body is
+        // read so a request that cannot be honoured is refused without paying for the upload.
+        let newVersionLock = try await ObjectLockService.newVersionLock(
+            req: req, bucketName: bucketName, requiresChecksum: true)
+
         // Stream the body to a spool file with bounded memory - never buffered whole. The
         // spooler decodes aws-chunked framing (verifying every chunk signature), computes
         // MD5/SHA256 incrementally, and enforces the declared x-amz-content-sha256. S3 allows
@@ -1034,6 +1078,7 @@ struct S3Controller: RouteCollection {
         }
         meta.httpHeaders = S3Service.storedObjectHeaders(from: req.headers)
         if S3Service.isReplicationWrite(req) { meta.replicationStatus = S3Service.replicaStatus }
+        meta.lock = newVersionLock.state(createdAt: meta.updatedAt)
 
         // x-amz-tagging sets tags inline at upload time - URL query-string encoded (verified
         // against the PutObject API reference)
@@ -1198,27 +1243,62 @@ struct S3Controller: RouteCollection {
     /// `.obj` `ObjectFileHandler.rewriteMetadata` + best-effort peer push unchanged when the
     /// target isn't erasure-coded. `static`, not instance-private - `S3Controller` has no stored
     /// state, so this is safely callable from other controllers too.
+    ///
+    /// `transform` may throw to refuse the change, in which case nothing is written anywhere.
+    /// `requireQuorum` is for changes that must not be lost (Object Lock): an erasure-coded
+    /// version then needs a write quorum of its shards to take the change, else 503 - a plain
+    /// one is already covered by `replicateWrite`'s own quorum wait and outbox.
     static func rewriteObjectMetadata(
         req: Request, bucketName: String, key: String, versionId: String?,
-        peers: [ClusterNodeInfo], transform: @escaping @Sendable (inout ObjectMeta) -> Void
+        peers: [ClusterNodeInfo], requireQuorum: Bool = false,
+        transform: @escaping @Sendable (inout ObjectMeta) throws -> Void
     ) async throws -> ObjectMeta {
-        let holdsLocalShard = try await S3Service.offloadBlockingIO(req) {
-            ErasureCodedObjectHandler.holdsAnyLocalShard(
-                bucketName: bucketName, key: key, versionId: versionId)
+        // Shards of a versioned object live under its version id, so "the current version"
+        // has to be resolved to one before looking for them - asking with nil would miss the
+        // shards and fall through to a plain file that does not exist.
+        let (holdsLocalShard, shardVersionId) = try await S3Service.offloadBlockingIO(req) {
+            let shardVersionId =
+                versionId
+                ?? (ObjectFileHandler.isVersioned(bucketName: bucketName, key: key)
+                    ? try? ObjectFileHandler.getLatestVersionId(bucketName: bucketName, key: key)
+                    : nil)
+            let holds = ErasureCodedObjectHandler.holdsAnyLocalShard(
+                bucketName: bucketName, key: key, versionId: shardVersionId)
+            return (holds, shardVersionId)
         }
         if holdsLocalShard,
             let placement = await ErasureCodedDeleteCoordinator.ecPlacement(
                 app: req.application, bucketName: bucketName, key: key),
             placement.responsible.contains(where: { $0.id == placement.selfNodeId })
         {
-            return try await ErasureCodedWriteCoordinator.rewriteMetadata(
-                app: req.application, bucketName: bucketName, key: key, versionId: versionId,
-                responsible: placement.responsible, selfNodeId: placement.selfNodeId,
-                transform: transform)
+            do {
+                return try await ErasureCodedWriteCoordinator.rewriteMetadata(
+                    app: req.application, bucketName: bucketName, key: key,
+                    versionId: shardVersionId, responsible: placement.responsible,
+                    selfNodeId: placement.selfNodeId, requireQuorum: requireQuorum,
+                    transform: transform)
+            } catch let error as ErasureCodedCoordinatorError {
+                throw S3Error(
+                    status: .serviceUnavailable, code: "ServiceUnavailable",
+                    message: "\(error)", requestId: req.id)
+            }
         }
 
-        let resolvedPath = try await S3Service.offloadBlockingIO(req) {
-            try ObjectFileHandler.resolvePath(bucketName: bucketName, key: key, versionId: versionId)
+        let resolvedPath: String? = try await S3Service.offloadBlockingIO(req) {
+            if let path = try ObjectFileHandler.resolvePath(
+                bucketName: bucketName, key: key, versionId: versionId)
+            {
+                return path
+            }
+            // The "null" version of a key written before versioning was enabled lives at the
+            // plain path (the same fallback GET and deleteVersion have).
+            let plainPath = ObjectFileHandler.storagePath(for: bucketName, key: key)
+            if versionId == "null",
+                ObjectFileHandler.keyExists(for: bucketName, key: key, path: plainPath)
+            {
+                return plainPath
+            }
+            return nil
         }
         guard let path = resolvedPath else {
             throw S3Error(
@@ -1579,6 +1659,12 @@ struct S3Controller: RouteCollection {
 
         let attributes = try attributes(sourceMeta)
 
+        // The copy is a new version of its own: it takes the lock this request asks for or the
+        // destination bucket's default, never the source's (verified against the CopyObject
+        // API reference).
+        let newVersionLock = try await ObjectLockService.newVersionLock(
+            req: req, bucketName: destinationBucket, requiresChecksum: false)
+
         // The destination's ETag is the plain MD5 of the copied bytes. A single-part source's
         // ETag already is exactly that; a multipart source ("-N" suffix) needs one streaming
         // hash pass over the payload.
@@ -1620,6 +1706,7 @@ struct S3Controller: RouteCollection {
             checksum: destinationChecksum,
             httpHeaders: attributes.httpHeaders
         )
+        destinationMeta.lock = newVersionLock.state(createdAt: destinationMeta.updatedAt)
 
         // Write with versioning support - payload window-copied from the source file. Real
         // blocking file IO (open/read/write/fsync/rename), so it's offloaded rather than
@@ -1833,6 +1920,15 @@ struct S3Controller: RouteCollection {
                 req: req, bucketName: bucketName, key: keyPath)
         }
 
+        // GetObjectRetention / GetObjectLegalHold - their own permissions, strict auth only.
+        let subresources = S3Service.queryParameterNames(from: req.url.query ?? "")
+        if subresources.contains("retention") {
+            return try await handleObjectRetentionGet(req: req, bucketName: bucketName, key: keyPath)
+        }
+        if subresources.contains("legal-hold") {
+            return try await handleObjectLegalHoldGet(req: req, bucketName: bucketName, key: keyPath)
+        }
+
         // GetObjectTagging - a different permission than GetObject in S3, not covered by
         // the bucket-policy public-access whitelist, so it always requires strict auth. Exact
         // parameter-name match: a plain GetObject with e.g.
@@ -1848,8 +1944,11 @@ struct S3Controller: RouteCollection {
         let authInfo = try await S3Service.authenticateOrAuthorizePublic(
             req: req, bucketName: bucketName,
             action: versionId != nil ? .getObjectVersion : .getObject, key: keyPath)
-        // `response-*` overrides apply to signed requests only, as on S3.
-        let applyOverrides: (Response) -> Response = { response in
+        // What every successful response gets on its way out: the version's Object Lock
+        // headers (owner only), and the `response-*` overrides - signed requests only, as on S3.
+        let finish: (Response, ObjectMeta) async -> Response = { response, meta in
+            await ObjectLockService.addLockHeaders(
+                to: response, meta: meta, req: req, bucketName: bucketName, authInfo: authInfo)
             if authInfo != nil { S3Service.applyResponseHeaderOverrides(req: req, to: response) }
             return response
         }
@@ -1969,7 +2068,7 @@ struct S3Controller: RouteCollection {
                             try await writer.writeBuffer(chunk)
                         }
                     }, count: bodyLength)
-                return applyOverrides(response)
+                return await finish(response, meta)
             }
         }
 
@@ -2040,7 +2139,7 @@ struct S3Controller: RouteCollection {
                 response.headers.replaceOrAdd(
                     name: S3Service.partsCountHeader, value: String(partSelection.partsCount))
             }
-            return applyOverrides(response)
+            return await finish(response, meta)
         }
 
         // Small payloads: one buffered read is cheaper than a threadpool round trip. The
@@ -2069,7 +2168,7 @@ struct S3Controller: RouteCollection {
             response.headers.replaceOrAdd(
                 name: S3Service.partsCountHeader, value: String(partSelection.partsCount))
         }
-        return applyOverrides(response)
+        return await finish(response, freshMeta)
     }
 
     // DELETE /:bucketName/*key
@@ -2117,8 +2216,12 @@ struct S3Controller: RouteCollection {
                 return response
             }
         } else {
+            // A permanent version delete runs on the key's primary, like every Object Lock
+            // change: the delete and a concurrent PutObjectRetention then meet in one key lock
+            // instead of each passing its check on a different node.
             switch try await ObjectRoutingService.routeForWrite(
-                req: req, bucketName: bucketName, key: keyPath, requirePrimary: isAbortMultipart)
+                req: req, bucketName: bucketName, key: keyPath,
+                requirePrimary: isAbortMultipart || (deleteVersionId != nil && !isTaggingDelete))
             {
             case .local(let localPeers):
                 peers = localPeers
@@ -2151,9 +2254,16 @@ struct S3Controller: RouteCollection {
         // Unlike external replication (below), cluster peers physically hold the exact same
         // version files as this node, so an explicit historical-version delete DOES need to
         // propagate - always fan out, not just for current-object deletes.
-        let outcome = try await ClusterReplicationService.coordinateDelete(
-            app: req.application, bucketName: bucketName, key: keyPath, versionId: versionId,
-            versioningStatus: versioningStatus, peers: peers)
+        let outcome: S3Service.ObjectDeleteOutcome
+        do {
+            outcome = try await ClusterReplicationService.coordinateDelete(
+                app: req.application, bucketName: bucketName, key: keyPath, versionId: versionId,
+                versioningStatus: versioningStatus, peers: peers,
+                removal: .delete(
+                    bypassGovernance: ObjectLockRequest.bypassesGovernance(req.headers)))
+        } catch is ObjectLockedError {
+            throw ObjectLockService.denied(requestId: req.id)
+        }
         // `aws s3 rm s3://b/folder/` on a folder with no marker object is how clients remove an
         // empty folder; S3 answers 204 either way, so also drop the lingering directory.
         if keyPath.hasSuffix("/") {
@@ -2218,6 +2328,8 @@ struct S3Controller: RouteCollection {
         let (objects, quiet) = try parseDeleteObjectsBody(bodyString, requestId: req.id)
 
         let versioningStatus = await BucketVersioningCache.shared.resolvedStatus(app: req.application, bucket: bucketName)
+        // One header for the whole batch (verified against the DeleteObjects API reference).
+        let bypassGovernance = ObjectLockRequest.bypassesGovernance(req.headers)
 
         enum Outcome {
             case deleted(DeletedEntry)
@@ -2234,7 +2346,8 @@ struct S3Controller: RouteCollection {
             do {
                 let outcome = try await ClusterReplicationService.deleteObjectClusterWide(
                     req: req, bucketName: bucketName, key: object.key,
-                    versionId: object.versionId, versioningStatus: versioningStatus)
+                    versionId: object.versionId, versioningStatus: versioningStatus,
+                    bypassGovernance: bypassGovernance)
                 if object.key.hasSuffix("/") {
                     await ClusterReplicationService.pruneEmptyPrefix(
                         app: req.application, bucketName: bucketName, prefix: object.key)
@@ -2260,6 +2373,12 @@ struct S3Controller: RouteCollection {
                         deleteMarker: outcome.isDeleteMarker ? true : nil,
                         deleteMarkerVersionId: outcome.isDeleteMarker ? outcome.versionId : nil
                     ))
+            } catch is ObjectLockedError {
+                // A locked version fails on its own; the rest of the batch still goes through.
+                return .failed(
+                    DeleteErrorEntry(
+                        key: object.key, versionId: object.versionId, code: "AccessDenied",
+                        message: ObjectLockState.deniedMessage))
             } catch {
                 return .failed(
                     DeleteErrorEntry(
@@ -2442,6 +2561,12 @@ struct S3Controller: RouteCollection {
         let checksumAlgorithm = S3Service.requestedChecksumAlgorithm(req)
         let checksumType = req.headers.first(name: "x-amz-checksum-type")?.uppercased()
 
+        // Lock headers are given once, here, and kept with the upload until it completes
+        // (verified against the CreateMultipartUpload API reference).
+        let objectLock = try await ObjectLockService.newVersionLock(
+            req: req, bucketName: bucketName, requiresChecksum: false
+        ).request
+
         let storedHeaders = S3Service.storedObjectHeaders(from: req.headers)
         let userMetadata = metadata
         let isReplica = S3Service.isReplicationWrite(req)
@@ -2454,7 +2579,8 @@ struct S3Controller: RouteCollection {
                 checksumAlgorithm: checksumAlgorithm,
                 checksumType: checksumType,
                 httpHeaders: storedHeaders,
-                replicationStatus: isReplica ? S3Service.replicaStatus : nil
+                replicationStatus: isReplica ? S3Service.replicaStatus : nil,
+                objectLock: objectLock
             )
         }
 
@@ -2590,6 +2716,10 @@ struct S3Controller: RouteCollection {
         versioningStatus: VersioningStatus
     ) async throws -> MultipartCompletion {
         let bucketName = claim.bucketName
+        // The bucket's default retention applies from completion, when the version comes into
+        // being - also to an upload started before the default was set.
+        let bucketLock = try await ObjectLockService.configuration(
+            app: req.application, bucketName: bucketName, requestId: req.id)
         var usedEC = false
         let etag: String
         let versionId: String?
@@ -2600,7 +2730,8 @@ struct S3Controller: RouteCollection {
                 req: req, bucketName: bucketName, key: key)
         {
             let plan = try await S3Service.offloadBlockingIO(req) {
-                try MultipartFileHandler.prepareCompletion(claim: claim, parts: parts)
+                try MultipartFileHandler.prepareCompletion(
+                    claim: claim, parts: parts, bucketLock: bucketLock)
             }
             let (mintedVersionId, versionedMeta, priorLatestVersionId) = try await S3Service.offloadBlockingIO(req) {
                 try Self.prepareErasureCodedVersionedWrite(
@@ -2633,7 +2764,8 @@ struct S3Controller: RouteCollection {
         } else {
             let result = try await S3Service.offloadBlockingIO(req) {
                 try MultipartFileHandler.completeUpload(
-                    claim: claim, parts: parts, versioningStatus: versioningStatus)
+                    claim: claim, parts: parts, versioningStatus: versioningStatus,
+                    bucketLock: bucketLock)
             }
             etag = result.etag
             versionId = result.versionId

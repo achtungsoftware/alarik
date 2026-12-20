@@ -2145,6 +2145,258 @@ echo ""
 echo "=== Trailing Checksum Tests Complete ==="
 echo ""
 
+echo "=== Object Lock Tests ==="
+
+# An ISO 8601 UTC timestamp <seconds> from now. BSD date (macOS) takes the epoch with -r, GNU
+# date with -d @epoch.
+lock_timestamp() {
+    local at=$(( $(date +%s) + $1 ))
+    date -u -r "$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ
+}
+
+# expect_denied <description> <command...> - the command must fail with AccessDenied.
+expect_denied() {
+    local description=$1
+    shift
+    local output
+    if output=$("$@" 2>&1); then
+        fail "$description (the request succeeded)."
+    elif echo "$output" | grep -q "AccessDenied"; then
+        pass "$description."
+    else
+        fail "$description (failed, but not with AccessDenied)."
+        echo "  Response: $output"
+    fi
+}
+
+LOCK_BUCKET="bucket-object-lock"
+LOCK_BODY=$(mktemp)
+echo "object lock payload" > "$LOCK_BODY"
+
+echo "Testing bucket creation with Object Lock..."
+aws_s3 s3api create-bucket --bucket $LOCK_BUCKET --object-lock-enabled-for-bucket >/dev/null
+if [ "$(aws_s3 s3api get-object-lock-configuration --bucket $LOCK_BUCKET \
+    | jq -r '.ObjectLockConfiguration.ObjectLockEnabled')" == "Enabled" ]; then
+    pass "A bucket created with --object-lock-enabled-for-bucket reports Object Lock as Enabled."
+else
+    fail "GetObjectLockConfiguration did not report Enabled."
+fi
+if [ "$(aws_s3 s3api get-bucket-versioning --bucket $LOCK_BUCKET | jq -r '.Status')" == "Enabled" ]; then
+    pass "Enabling Object Lock at creation also enables versioning."
+else
+    fail "Versioning is not Enabled on the Object Lock bucket."
+fi
+
+if aws_s3 s3api put-bucket-versioning --bucket $LOCK_BUCKET \
+    --versioning-configuration Status=Suspended >/dev/null 2>&1; then
+    fail "Versioning could be suspended on an Object Lock bucket."
+else
+    pass "Versioning cannot be suspended on an Object Lock bucket."
+fi
+
+LOCK_MISSING=$(aws_s3 s3api get-object-lock-configuration --bucket bucket-no-ver-1 2>&1)
+if echo "$LOCK_MISSING" | grep -q "ObjectLockConfigurationNotFoundError"; then
+    pass "GetObjectLockConfiguration on a bucket without Object Lock returns ObjectLockConfigurationNotFoundError."
+else
+    fail "Expected ObjectLockConfigurationNotFoundError, got: $LOCK_MISSING"
+fi
+
+LOCK_REFUSED=$(aws_s3 s3api put-object --bucket bucket-no-ver-1 --key lock-refused.txt --body "$LOCK_BODY" \
+    --object-lock-mode GOVERNANCE --object-lock-retain-until-date "$(lock_timestamp 3600)" 2>&1)
+if echo "$LOCK_REFUSED" | grep -q "InvalidRequest"; then
+    pass "Lock headers on a bucket without Object Lock are refused."
+else
+    fail "Expected InvalidRequest for lock headers on a plain bucket, got: $LOCK_REFUSED"
+fi
+
+# ── Governance retention ──
+echo "Testing governance retention..."
+GOV_UNTIL=$(lock_timestamp 3600)
+GOV_VERSION=$(aws_s3 s3api put-object --bucket $LOCK_BUCKET --key governed.txt --body "$LOCK_BODY" \
+    --object-lock-mode GOVERNANCE --object-lock-retain-until-date "$GOV_UNTIL" | jq -r '.VersionId')
+GOV_HEAD=$(aws_s3 s3api head-object --bucket $LOCK_BUCKET --key governed.txt)
+if [ "$(echo "$GOV_HEAD" | jq -r '.ObjectLockMode')" == "GOVERNANCE" ] \
+    && [ -n "$(echo "$GOV_HEAD" | jq -r '.ObjectLockRetainUntilDate // empty')" ]; then
+    pass "HeadObject reports the retention mode and date set at upload."
+else
+    fail "HeadObject did not report the retention: $GOV_HEAD"
+fi
+if [ "$(aws_s3 s3api get-object-retention --bucket $LOCK_BUCKET --key governed.txt \
+    | jq -r '.Retention.Mode')" == "GOVERNANCE" ]; then
+    pass "GetObjectRetention returns the stored retention."
+else
+    fail "GetObjectRetention did not return GOVERNANCE."
+fi
+
+expect_denied "Deleting a governance-locked version without the bypass is denied" \
+    aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key governed.txt --version-id "$GOV_VERSION"
+expect_denied "Shortening a governance retention without the bypass is denied" \
+    aws_s3 s3api put-object-retention --bucket $LOCK_BUCKET --key governed.txt \
+    --retention "{\"Mode\":\"GOVERNANCE\",\"RetainUntilDate\":\"$(lock_timestamp 600)\"}"
+
+if aws_s3 s3api put-object-retention --bucket $LOCK_BUCKET --key governed.txt \
+    --retention "{\"Mode\":\"GOVERNANCE\",\"RetainUntilDate\":\"$(lock_timestamp 7200)\"}" >/dev/null 2>&1; then
+    pass "A governance retention can be extended without the bypass."
+else
+    fail "Extending a governance retention failed."
+fi
+
+if aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key governed.txt --version-id "$GOV_VERSION" \
+    --bypass-governance-retention >/dev/null 2>&1 \
+    && ! aws_s3 s3api head-object --bucket $LOCK_BUCKET --key governed.txt \
+        --version-id "$GOV_VERSION" >/dev/null 2>&1; then
+    pass "A governance-locked version is deleted with --bypass-governance-retention."
+else
+    fail "Deleting a governance-locked version with the bypass did not remove it."
+fi
+
+# ── Compliance retention ──
+echo "Testing compliance retention..."
+COMP_VERSION=$(aws_s3 s3api put-object --bucket $LOCK_BUCKET --key compliant.txt --body "$LOCK_BODY" \
+    --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$(lock_timestamp 3600)" | jq -r '.VersionId')
+
+expect_denied "Deleting a compliance-locked version is denied" \
+    aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key compliant.txt --version-id "$COMP_VERSION"
+expect_denied "Deleting a compliance-locked version is denied even with the governance bypass" \
+    aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key compliant.txt --version-id "$COMP_VERSION" \
+    --bypass-governance-retention
+expect_denied "Shortening a compliance retention is denied even with the governance bypass" \
+    aws_s3 s3api put-object-retention --bucket $LOCK_BUCKET --key compliant.txt --bypass-governance-retention \
+    --retention "{\"Mode\":\"COMPLIANCE\",\"RetainUntilDate\":\"$(lock_timestamp 600)\"}"
+expect_denied "Downgrading a compliance retention to governance is denied" \
+    aws_s3 s3api put-object-retention --bucket $LOCK_BUCKET --key compliant.txt --bypass-governance-retention \
+    --retention "{\"Mode\":\"GOVERNANCE\",\"RetainUntilDate\":\"$(lock_timestamp 86400)\"}"
+
+COMP_EXTENDED=$(lock_timestamp 7200)
+aws_s3 s3api put-object-retention --bucket $LOCK_BUCKET --key compliant.txt \
+    --retention "{\"Mode\":\"COMPLIANCE\",\"RetainUntilDate\":\"$COMP_EXTENDED\"}" >/dev/null 2>&1
+COMP_STORED=$(aws_s3 s3api get-object-retention --bucket $LOCK_BUCKET --key compliant.txt \
+    | jq -r '.Retention.RetainUntilDate')
+# The CLI prints the date with an offset (+00:00) where the request used Z.
+if [ "${COMP_STORED:0:19}" == "${COMP_EXTENDED:0:19}" ]; then
+    pass "A compliance retention can be extended, and reads back to the second."
+else
+    fail "Extended compliance retention reads back as '$COMP_STORED', expected '$COMP_EXTENDED'."
+fi
+
+# A simple DELETE is not a permanent delete: it adds a marker and the version stays.
+COMP_MARKER=$(aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key compliant.txt)
+if [ "$(echo "$COMP_MARKER" | jq -r '.DeleteMarker')" == "true" ]; then
+    pass "A simple DELETE on a locked object creates a delete marker."
+else
+    fail "A simple DELETE on a locked object did not create a delete marker: $COMP_MARKER"
+fi
+COMP_CONTENT=$(aws_s3 s3api get-object --bucket $LOCK_BUCKET --key compliant.txt \
+    --version-id "$COMP_VERSION" /dev/stdout 2>/dev/null | head -1)
+if [ "$COMP_CONTENT" == "object lock payload" ]; then
+    pass "The locked version is still readable by version id behind the delete marker."
+else
+    fail "The locked version is not readable behind the delete marker (got '$COMP_CONTENT')."
+fi
+# The marker itself is not protected.
+if aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key compliant.txt \
+    --version-id "$(echo "$COMP_MARKER" | jq -r '.VersionId')" >/dev/null 2>&1; then
+    pass "The delete marker over a locked version can be removed."
+else
+    fail "The delete marker over a locked version could not be removed."
+fi
+
+# ── Legal hold ──
+echo "Testing legal hold..."
+HOLD_VERSION=$(aws_s3 s3api put-object --bucket $LOCK_BUCKET --key held.txt --body "$LOCK_BODY" | jq -r '.VersionId')
+if echo "$(aws_s3 s3api get-object-legal-hold --bucket $LOCK_BUCKET --key held.txt 2>&1)" \
+    | grep -q "NoSuchObjectLockConfiguration"; then
+    pass "GetObjectLegalHold on an object never held returns NoSuchObjectLockConfiguration."
+else
+    fail "Expected NoSuchObjectLockConfiguration for an object without a legal hold."
+fi
+aws_s3 s3api put-object-legal-hold --bucket $LOCK_BUCKET --key held.txt --legal-hold Status=ON >/dev/null
+if [ "$(aws_s3 s3api get-object-legal-hold --bucket $LOCK_BUCKET --key held.txt | jq -r '.LegalHold.Status')" == "ON" ] \
+    && [ "$(aws_s3 s3api head-object --bucket $LOCK_BUCKET --key held.txt | jq -r '.ObjectLockLegalHoldStatus')" == "ON" ]; then
+    pass "A legal hold is reported by GetObjectLegalHold and HeadObject."
+else
+    fail "The legal hold is not reported as ON."
+fi
+expect_denied "Deleting a version under legal hold is denied, bypass or not" \
+    aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key held.txt --version-id "$HOLD_VERSION" \
+    --bypass-governance-retention
+aws_s3 s3api put-object-legal-hold --bucket $LOCK_BUCKET --key held.txt --legal-hold Status=OFF >/dev/null
+if aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key held.txt --version-id "$HOLD_VERSION" >/dev/null 2>&1; then
+    pass "Once the legal hold is lifted the version can be deleted."
+else
+    fail "The version could not be deleted after lifting the legal hold."
+fi
+
+# ── Default retention, multi-object delete, multipart ──
+echo "Testing the bucket's default retention..."
+aws_s3 s3api put-object-lock-configuration --bucket $LOCK_BUCKET --object-lock-configuration \
+    '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":1}}}' >/dev/null
+if [ "$(aws_s3 s3api get-object-lock-configuration --bucket $LOCK_BUCKET \
+    | jq -r '.ObjectLockConfiguration.Rule.DefaultRetention | "\(.Mode)/\(.Days)"')" == "GOVERNANCE/1" ]; then
+    pass "PutObjectLockConfiguration stores the default retention."
+else
+    fail "The default retention did not read back as GOVERNANCE/1."
+fi
+
+echo "defaulted" | aws_s3 s3 cp - s3://$LOCK_BUCKET/defaulted.txt >/dev/null
+echo "free to go" | aws_s3 s3 cp - s3://bucket-ver-1/lock-batch-free.txt >/dev/null
+DEFAULT_VERSION=$(aws_s3 s3api list-object-versions --bucket $LOCK_BUCKET --prefix defaulted.txt \
+    | jq -r '.Versions[0].VersionId')
+if [ "$(aws_s3 s3api head-object --bucket $LOCK_BUCKET --key defaulted.txt | jq -r '.ObjectLockMode')" == "GOVERNANCE" ]; then
+    pass "An upload without lock headers takes the bucket's default retention."
+else
+    fail "The upload did not take the bucket's default retention."
+fi
+
+BATCH_RESULT=$(aws_s3 s3api delete-objects --bucket $LOCK_BUCKET \
+    --delete "{\"Objects\":[{\"Key\":\"defaulted.txt\",\"VersionId\":\"$DEFAULT_VERSION\"},{\"Key\":\"never-existed.txt\"}]}")
+if [ "$(echo "$BATCH_RESULT" | jq -r '.Errors[0].Code')" == "AccessDenied" ] \
+    && [ "$(echo "$BATCH_RESULT" | jq -r '.Errors[0].Key')" == "defaulted.txt" ] \
+    && [ "$(echo "$BATCH_RESULT" | jq -r '.Deleted | length')" == "1" ]; then
+    pass "DeleteObjects reports a locked version as an AccessDenied error and completes the rest of the batch."
+else
+    fail "DeleteObjects did not report the locked version correctly: $BATCH_RESULT"
+fi
+BATCH_BYPASS=$(aws_s3 s3api delete-objects --bucket $LOCK_BUCKET --bypass-governance-retention \
+    --delete "{\"Objects\":[{\"Key\":\"defaulted.txt\",\"VersionId\":\"$DEFAULT_VERSION\"}]}")
+if [ "$(echo "$BATCH_BYPASS" | jq -r '.Deleted[0].Key')" == "defaulted.txt" ] \
+    && [ "$(echo "$BATCH_BYPASS" | jq -r '.Errors | length')" == "0" ]; then
+    pass "DeleteObjects with --bypass-governance-retention deletes a governance-locked version."
+else
+    fail "DeleteObjects with the bypass did not delete the version: $BATCH_BYPASS"
+fi
+
+echo "Testing a multipart upload into the Object Lock bucket..."
+LOCK_LARGE=$(mktemp)
+dd if=/dev/urandom of="$LOCK_LARGE" bs=1M count=17 2>/dev/null
+aws_s3 s3 cp "$LOCK_LARGE" s3://$LOCK_BUCKET/large-locked.bin >/dev/null
+LARGE_HEAD=$(aws_s3 s3api head-object --bucket $LOCK_BUCKET --key large-locked.bin)
+LARGE_VERSION=$(echo "$LARGE_HEAD" | jq -r '.VersionId')
+if [[ "$(echo "$LARGE_HEAD" | jq -r '.ETag')" == *"-"* ]] \
+    && [ "$(echo "$LARGE_HEAD" | jq -r '.ObjectLockMode')" == "GOVERNANCE" ]; then
+    pass "A multipart upload is locked with the default retention on completion."
+else
+    fail "The multipart upload was not locked on completion: $LARGE_HEAD"
+fi
+expect_denied "Deleting the locked multipart object's version is denied" \
+    aws_s3 s3api delete-object --bucket $LOCK_BUCKET --key large-locked.bin --version-id "$LARGE_VERSION"
+
+# A copy does not inherit the source's lock - here it takes the destination's default instead,
+# and into a bucket without Object Lock it takes none.
+aws_s3 s3api copy-object --bucket bucket-ver-1 --key copy-of-locked.bin \
+    --copy-source "$LOCK_BUCKET/large-locked.bin" >/dev/null
+if [ "$(aws_s3 s3api head-object --bucket bucket-ver-1 --key copy-of-locked.bin | jq -r '.ObjectLockMode // "none"')" == "none" ]; then
+    pass "A copy of a locked object into a bucket without Object Lock carries no lock."
+else
+    fail "A copy into a bucket without Object Lock unexpectedly carries a lock."
+fi
+
+rm -f "$LOCK_BODY" "$LOCK_LARGE"
+
+echo ""
+echo "=== Object Lock Tests Complete ==="
+echo ""
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo "=== Results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 [ "$FAIL_COUNT" -eq 0 ] && exit 0 || exit 1

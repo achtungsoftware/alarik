@@ -58,6 +58,13 @@ final class ErasureCodedReplicationTask: @unchecked Sendable, Codable {
     /// receiver compares before deleting. Nil for versioned deletes (a version id is unique) and
     /// for rows written before this field existed.
     var expectedETag: String?
+    /// See `ClusterReplicationTask.bypassGovernance`.
+    var bypassGovernance: Bool?
+
+    /// See `ClusterReplicationTask.removal`.
+    var removal: ObjectRemoval {
+        reason == .reclaim ? .relocation : .delete(bypassGovernance: bypassGovernance ?? false)
+    }
 
     init(
         bucketName: String,
@@ -67,7 +74,8 @@ final class ErasureCodedReplicationTask: @unchecked Sendable, Codable {
         operation: Operation,
         targetNodeId: UUID,
         reason: Reason,
-        expectedETag: String? = nil
+        expectedETag: String? = nil,
+        bypassGovernance: Bool? = nil
     ) {
         // The id IS the task's identity, so the mailbox can tell a repeat from a new task by
         // path alone (`OutboxMailbox.store`): read-repair and the rank-0 gap sweep re-request the
@@ -88,6 +96,7 @@ final class ErasureCodedReplicationTask: @unchecked Sendable, Codable {
         self.state = .pending
         self.createdAt = Date()
         self.expectedETag = expectedETag
+        self.bypassGovernance = bypassGovernance
     }
 
     static func identity(

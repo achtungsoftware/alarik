@@ -91,9 +91,18 @@ struct LifecycleService {
                     context: clusterContext, bucketName: bucketName, key: object.key)
                 guard isPrimary else { continue }
 
-                let outcome = try await ClusterReplicationService.coordinateDelete(
-                    app: app, bucketName: bucketName, key: object.key, versionId: nil,
-                    versioningStatus: versioningStatus, peers: peers)
+                // Never a bypass: a lifecycle rule does not outrank a retention. In a versioned
+                // bucket this only adds a delete marker, which Object Lock allows; a locked
+                // object in a bucket without versioning is left alone, like the next one.
+                let outcome: S3Service.ObjectDeleteOutcome
+                do {
+                    outcome = try await ClusterReplicationService.coordinateDelete(
+                        app: app, bucketName: bucketName, key: object.key, versionId: nil,
+                        versioningStatus: versioningStatus, peers: peers,
+                        removal: .delete(bypassGovernance: false))
+                } catch is ObjectLockedError {
+                    continue
+                }
 
                 await NotificationService.emit(
                     event: outcome.isDeleteMarker
@@ -111,6 +120,10 @@ struct LifecycleService {
     /// noncurrent, so this is approximated as the creation time of the next-newer version in
     /// the chain (the version that superseded them) - the closest equivalent derivable from the
     /// existing storage format.
+    ///
+    /// A version under retention or legal hold is skipped (verified against the Object Lock
+    /// user guide: lifecycle cannot delete a locked version) and expires on a later sweep, once
+    /// its lock has run out.
     private static func expireNoncurrentVersions(
         bucketName: String, prefix: String, days: Int, pageSize: Int, app: Application
     ) async throws {
@@ -150,14 +163,26 @@ struct LifecycleService {
                 let becameNoncurrentAt = chain[i - 1].updatedAt
                 guard becameNoncurrentAt <= cutoff else { continue }
 
+                // Known from the header already read for the chain, so a locked version costs
+                // no delete attempt. The delete below still checks under the key lock - this
+                // is the shortcut, not the guarantee.
+                let removal = ObjectRemoval.delete(bypassGovernance: false)
+                guard !removal.isRefused(by: version.lock) else { continue }
+
                 // Unlike external replication (ReplicationClient.replicateDelete), cluster peers
                 // physically hold the exact same version files as this node, so this specific
                 // historical version does need to propagate - versioningStatus is irrelevant
                 // here since coordinateDelete's own deleteObject always hard-deletes an
                 // explicitly-versionId'd delete.
-                let outcome = try await ClusterReplicationService.coordinateDelete(
-                    app: app, bucketName: bucketName, key: key, versionId: versionId,
-                    versioningStatus: .disabled, peers: peers)
+                let outcome: S3Service.ObjectDeleteOutcome
+                do {
+                    outcome = try await ClusterReplicationService.coordinateDelete(
+                        app: app, bucketName: bucketName, key: key, versionId: versionId,
+                        versioningStatus: .disabled, peers: peers, removal: removal)
+                } catch is ObjectLockedError {
+                    // Locked since the listing, or on a peer whose copy is ahead of this one.
+                    continue
+                }
 
                 await NotificationService.emit(
                     event: .lifecycleExpirationDelete, bucketName: bucketName, key: key,

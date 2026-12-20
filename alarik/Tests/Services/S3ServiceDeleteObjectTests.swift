@@ -58,7 +58,8 @@ struct S3ServiceDeleteObjectTests {
         // permanently and silently destroy v1/v2 instead of only affecting the null version.
         let outcome = try S3Service.deleteObject(
             bucketName: "delete-test-bucket", key: key, versionId: nil,
-            versioningStatus: .suspended)
+            versioningStatus: .suspended,
+            removal: .delete(bypassGovernance: false))
 
         #expect(outcome.isDeleteMarker == true)
         #expect(outcome.versionId == "null")
@@ -90,7 +91,8 @@ struct S3ServiceDeleteObjectTests {
 
         let outcome = try S3Service.deleteObject(
             bucketName: "delete-test-bucket", key: key, versionId: nil,
-            versioningStatus: .disabled)
+            versioningStatus: .disabled,
+            removal: .delete(bypassGovernance: false))
 
         #expect(outcome.isDeleteMarker == false)
         #expect(outcome.versionId == nil)
@@ -108,7 +110,8 @@ struct S3ServiceDeleteObjectTests {
             bucketName: "delete-test-bucket", key: key, versioningStatus: .enabled)
 
         let outcome = try S3Service.deleteObject(
-            bucketName: "delete-test-bucket", key: key, versionId: nil, versioningStatus: .enabled)
+            bucketName: "delete-test-bucket", key: key, versionId: nil, versioningStatus: .enabled,
+            removal: .delete(bypassGovernance: false))
 
         #expect(outcome.isDeleteMarker == true)
         #expect(outcome.versionId != nil)

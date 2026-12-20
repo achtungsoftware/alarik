@@ -352,6 +352,20 @@ async function downloadVersion(versionId: string) {
     }
 }
 
+/// The Object Lock state of a version, as a badge: an expired retention is not shown, it no
+/// longer protects anything.
+function getVersionLockBadge(version: BrowserItem) {
+    if (version.legalHold) {
+        return { label: "Legal hold", title: "Under legal hold - cannot be deleted until the hold is lifted" };
+    }
+    if (version.retentionMode && version.retainUntil && new Date(version.retainUntil) > new Date()) {
+        const until = new Date(version.retainUntil).toLocaleString();
+        const mode = version.retentionMode === "COMPLIANCE" ? "Compliance" : "Governance";
+        return { label: `${mode} until ${until}`, title: `Retained in ${mode.toLowerCase()} mode until ${until}` };
+    }
+    return null;
+}
+
 function getVersionStatusBadge(version: BrowserItem) {
     if (version.isDeleteMarker) {
         return { label: "Delete Marker", color: "error" as const };
@@ -471,6 +485,9 @@ function getVersionStatusBadge(version: BrowserItem) {
                                             <UBadge v-if="getVersionStatusBadge(version)" :color="getVersionStatusBadge(version)!.color" variant="subtle" size="xs">
                                                 {{ getVersionStatusBadge(version)!.label }}
                                             </UBadge>
+                                            <UBadge v-if="getVersionLockBadge(version)" icon="i-lucide-lock" color="primary" variant="subtle" size="xs" :title="getVersionLockBadge(version)!.title">
+                                                {{ getVersionLockBadge(version)!.label }}
+                                            </UBadge>
                                         </div>
                                         <div class="text-xs text-muted mt-1">
                                             {{ new Date(version.lastModified).toLocaleString() }}
@@ -505,7 +522,17 @@ function getVersionStatusBadge(version: BrowserItem) {
                                             :loading="restoringVersionId === version.versionId"
                                             @click="restoreVersion(version.versionId!)"
                                         />
-                                        <UButton icon="i-lucide-trash-2" color="error" variant="ghost" size="xs" title="Delete this version permanently" aria-label="Delete this version permanently" :loading="deletingVersionId === version.versionId" @click="deleteVersion(version.versionId!)" />
+                                        <UButton
+                                            icon="i-lucide-trash-2"
+                                            color="error"
+                                            variant="ghost"
+                                            size="xs"
+                                            :title="getVersionLockBadge(version) ? 'Protected by Object Lock' : 'Delete this version permanently'"
+                                            aria-label="Delete this version permanently"
+                                            :disabled="!!getVersionLockBadge(version)"
+                                            :loading="deletingVersionId === version.versionId"
+                                            @click="deleteVersion(version.versionId!)"
+                                        />
                                     </div>
                                 </div>
                             </div>

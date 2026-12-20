@@ -1087,6 +1087,167 @@ else
     fail "Expected tag value 'cluster-test' visible from node 3, got '$TAG_VALUE'."
 fi
 
+# ── Test 21b: Object Lock holds on every node, whichever one a request lands on ──
+# A lock is only worth anything if no node can be talked into deleting the version: the lock is
+# set through one node, and the delete is then tried through every node in turn - including ones
+# that never saw the request that set it. Every node has to refuse, and the version has to stay
+# readable from all of them.
+echo ""
+echo "=== Test: Object Lock is enforced on every node ==="
+
+# ISO 8601 UTC, <seconds> from now (BSD date takes the epoch with -r, GNU date with -d @epoch).
+lock_timestamp() {
+    local at=$(( $(date +%s) + $1 ))
+    date -u -r "$at" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$at" +%Y-%m-%dT%H:%M:%SZ
+}
+
+LOCK_BUCKET="cluster-object-lock-test"
+LOCK_BODY=$(mktemp)
+echo "locked across the cluster" > "$LOCK_BODY"
+aws --endpoint-url "${ENDPOINTS[0]}" s3api create-bucket --bucket $LOCK_BUCKET \
+    --object-lock-enabled-for-bucket >/dev/null 2>&1
+sleep 2
+
+LOCK_CONFIG_OK=1
+for i in $(seq 0 $((NODE_COUNT - 1))); do
+    if [ "$(aws --endpoint-url "${ENDPOINTS[$i]}" s3api get-object-lock-configuration --bucket $LOCK_BUCKET 2>/dev/null \
+        | jq -r '.ObjectLockConfiguration.ObjectLockEnabled')" != "Enabled" ]; then
+        LOCK_CONFIG_OK=0
+        echo "  node $i does not report Object Lock as enabled"
+    fi
+done
+if [ "$LOCK_CONFIG_OK" -eq 1 ]; then
+    pass "Every node reports the bucket's Object Lock configuration."
+else
+    fail "The bucket's Object Lock configuration is not visible on every node."
+fi
+
+# Retention set at upload through node 1.
+LOCK_VERSION=$(aws --endpoint-url "${ENDPOINTS[1]}" s3api put-object --bucket $LOCK_BUCKET --key locked.txt \
+    --body "$LOCK_BODY" --object-lock-mode GOVERNANCE \
+    --object-lock-retain-until-date "$(lock_timestamp 3600)" | jq -r '.VersionId')
+sleep 2
+
+LOCK_SEEN=1
+LOCK_REFUSED=1
+for i in $(seq 0 $((NODE_COUNT - 1))); do
+    if [ "$(aws --endpoint-url "${ENDPOINTS[$i]}" s3api head-object --bucket $LOCK_BUCKET --key locked.txt 2>/dev/null \
+        | jq -r '.ObjectLockMode')" != "GOVERNANCE" ]; then
+        LOCK_SEEN=0
+        echo "  node $i does not report the retention"
+    fi
+    if aws --endpoint-url "${ENDPOINTS[$i]}" s3api delete-object --bucket $LOCK_BUCKET --key locked.txt \
+        --version-id "$LOCK_VERSION" >/dev/null 2>&1; then
+        LOCK_REFUSED=0
+        echo "  node $i accepted a delete of the locked version"
+    fi
+done
+if [ "$LOCK_SEEN" -eq 1 ]; then
+    pass "A retention set through one node is reported by every node."
+else
+    fail "The retention is not reported by every node."
+fi
+if [ "$LOCK_REFUSED" -eq 1 ]; then
+    pass "Every node refuses to delete the governance-locked version without the bypass."
+else
+    fail "At least one node deleted a governance-locked version."
+fi
+
+# Legal hold through node 2, retention upgraded to compliance through node 3: from here on not
+# even the bypass may remove it, through any node.
+aws --endpoint-url "${ENDPOINTS[2]}" s3api put-object-legal-hold --bucket $LOCK_BUCKET --key locked.txt \
+    --legal-hold Status=ON >/dev/null
+LOCK_COMPLIANCE_UNTIL=$(lock_timestamp 7200)
+aws --endpoint-url "${ENDPOINTS[3]}" s3api put-object-retention --bucket $LOCK_BUCKET --key locked.txt \
+    --bypass-governance-retention \
+    --retention "{\"Mode\":\"COMPLIANCE\",\"RetainUntilDate\":\"$LOCK_COMPLIANCE_UNTIL\"}" >/dev/null
+sleep 2
+
+LOCK_STATE_OK=1
+LOCK_BYPASS_REFUSED=1
+for i in $(seq 0 $((NODE_COUNT - 1))); do
+    NODE_MODE=$(aws --endpoint-url "${ENDPOINTS[$i]}" s3api get-object-retention --bucket $LOCK_BUCKET \
+        --key locked.txt 2>/dev/null | jq -r '.Retention.Mode')
+    NODE_HOLD=$(aws --endpoint-url "${ENDPOINTS[$i]}" s3api get-object-legal-hold --bucket $LOCK_BUCKET \
+        --key locked.txt 2>/dev/null | jq -r '.LegalHold.Status')
+    if [ "$NODE_MODE" != "COMPLIANCE" ] || [ "$NODE_HOLD" != "ON" ]; then
+        LOCK_STATE_OK=0
+        echo "  node $i reports retention '$NODE_MODE' / legal hold '$NODE_HOLD'"
+    fi
+    if aws --endpoint-url "${ENDPOINTS[$i]}" s3api delete-object --bucket $LOCK_BUCKET --key locked.txt \
+        --version-id "$LOCK_VERSION" --bypass-governance-retention >/dev/null 2>&1; then
+        LOCK_BYPASS_REFUSED=0
+        echo "  node $i accepted a bypassed delete of the compliance-locked version"
+    fi
+done
+if [ "$LOCK_STATE_OK" -eq 1 ]; then
+    pass "Retention and legal hold changed through different nodes read the same from every node."
+else
+    fail "Retention / legal hold differ between nodes."
+fi
+if [ "$LOCK_BYPASS_REFUSED" -eq 1 ]; then
+    pass "Every node refuses to delete the compliance-locked version, bypass or not."
+else
+    fail "At least one node deleted a compliance-locked version."
+fi
+
+# Compliance cannot be weakened through any node either.
+LOCK_WEAKENED=0
+for i in $(seq 0 $((NODE_COUNT - 1))); do
+    if aws --endpoint-url "${ENDPOINTS[$i]}" s3api put-object-retention --bucket $LOCK_BUCKET --key locked.txt \
+        --bypass-governance-retention \
+        --retention "{\"Mode\":\"GOVERNANCE\",\"RetainUntilDate\":\"$(lock_timestamp 600)\"}" >/dev/null 2>&1; then
+        LOCK_WEAKENED=1
+        echo "  node $i accepted a weaker retention"
+    fi
+done
+if [ "$LOCK_WEAKENED" -eq 0 ]; then
+    pass "No node accepts shortening or downgrading the compliance retention."
+else
+    fail "A node accepted a weaker retention over a compliance lock."
+fi
+
+# The batch delete, the console's version delete (from a node not responsible for the key) and a
+# simple DELETE: the first two are refused, the third only adds a marker.
+LOCK_BATCH=$(aws --endpoint-url "${ENDPOINTS[2]}" s3api delete-objects --bucket $LOCK_BUCKET \
+    --bypass-governance-retention \
+    --delete "{\"Objects\":[{\"Key\":\"locked.txt\",\"VersionId\":\"$LOCK_VERSION\"}]}" 2>/dev/null)
+if [ "$(echo "$LOCK_BATCH" | jq -r '.Errors[0].Code')" == "AccessDenied" ]; then
+    pass "Multi-Object Delete reports the locked version as AccessDenied."
+else
+    fail "Multi-Object Delete did not refuse the locked version: $LOCK_BATCH"
+fi
+
+LOCK_CONSOLE_INDEX=$(non_responsible_index "$LOCK_BUCKET" "locked.txt")
+LOCK_CONSOLE_ENDPOINT="${ENDPOINTS[${LOCK_CONSOLE_INDEX:-0}]}"
+LOCK_CONSOLE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+    "$LOCK_CONSOLE_ENDPOINT/api/v1/objects/version?bucket=$LOCK_BUCKET&key=locked.txt&versionId=$LOCK_VERSION" \
+    -H "Authorization: Bearer $TOKEN")
+if [ "$LOCK_CONSOLE_STATUS" == "403" ]; then
+    pass "The console's version delete is refused with 403 for a locked version."
+else
+    fail "The console's version delete answered $LOCK_CONSOLE_STATUS for a locked version, expected 403."
+fi
+
+aws --endpoint-url "${ENDPOINTS[0]}" s3api delete-object --bucket $LOCK_BUCKET --key locked.txt >/dev/null 2>&1
+sleep 2
+
+LOCK_SURVIVED=1
+for i in $(seq 0 $((NODE_COUNT - 1))); do
+    NODE_CONTENT=$(aws --endpoint-url "${ENDPOINTS[$i]}" s3api get-object --bucket $LOCK_BUCKET --key locked.txt \
+        --version-id "$LOCK_VERSION" /dev/stdout 2>/dev/null | head -1)
+    if [ "$NODE_CONTENT" != "locked across the cluster" ]; then
+        LOCK_SURVIVED=0
+        echo "  node $i cannot serve the locked version (got '$NODE_CONTENT')"
+    fi
+done
+if [ "$LOCK_SURVIVED" -eq 1 ]; then
+    pass "After every delete attempt, the locked version is intact and served by every node."
+else
+    fail "The locked version was lost or is not served by every node."
+fi
+rm -f "$LOCK_BODY"
+
 # ── Test 22: conditional GET (If-None-Match) via a forwarded node ──────────────
 echo ""
 echo "=== Test: conditional GET (If-None-Match) via a forwarded node ==="

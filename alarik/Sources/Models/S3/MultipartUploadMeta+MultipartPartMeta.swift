@@ -36,6 +36,9 @@ struct MultipartUploadMeta: Codable {
     var httpHeaders: [String: String]? = nil
     /// See `ObjectMeta.replicationStatus`; decided at CreateMultipartUpload from the request.
     var replicationStatus: String? = nil
+    /// The Object Lock settings given at CreateMultipartUpload, applied to the completed object
+    /// (see `ObjectLockState.forNewObject`). Optional: older upload directories decode as nil.
+    var objectLock: ObjectLockRequest? = nil
 }
 
 /// Metadata stored for each uploaded part

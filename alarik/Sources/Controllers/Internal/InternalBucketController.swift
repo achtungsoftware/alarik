@@ -112,7 +112,8 @@ struct InternalBucketController: RouteCollection, ConsoleBucketRoutes {
 
         try await BucketService.create(
             app: req.application, bucketName: create.name, userId: auth.userId,
-            versioningEnabled: create.versioningEnabled)
+            versioningEnabled: create.versioningEnabled,
+            objectLockEnabled: create.objectLockEnabled ?? false)
 
         // Read the created bucket back from the store to get the ID
         guard let bucket = try await Bucket.find(app: req.application, name: create.name),
@@ -180,6 +181,13 @@ struct InternalBucketController: RouteCollection, ConsoleBucketRoutes {
 
         let bucket = try await requireOwnedBucket(
             req: req, bucketName: bucketName, userId: auth.userId)
+
+        // See S3Controller.handleVersioningPut: Object Lock keeps versioning on.
+        if newStatus == .suspended, bucket.objectLock != nil {
+            throw Abort(
+                .conflict,
+                reason: "Versioning cannot be suspended on a bucket with Object Lock enabled.")
+        }
 
         bucket.versioningStatus = newStatus.rawValue
         try await bucket.save(app: req.application)

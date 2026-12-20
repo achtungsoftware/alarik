@@ -83,7 +83,8 @@ struct S3Service {
     /// Whether this write or delete was issued by another Alarik's bucket replication. Such a
     /// change is stored as a replica and never replicated onward: two buckets replicating to
     /// each other would otherwise bounce every version back and forth forever. Any client may
-    /// set the header; all it can do is keep the caller's own write from being replicated.
+    /// set the header; all it can do is keep the caller's own write from being replicated (and
+    /// skip the upload-checksum rule of an Object Lock bucket, see `ObjectLockService`).
     static func isReplicationWrite(_ req: Request) -> Bool {
         req.headers.first(name: replicationSourceHeader) != nil
     }
@@ -789,6 +790,7 @@ struct S3Service {
             || names.contains("cors")
             || names.contains("notification")
             || names.contains("replication")
+            || names.contains("object-lock")
     }
 
     static func handleSubresourceQuery(query: String, req: Request, bucket: Bucket?) async throws
@@ -824,6 +826,10 @@ struct S3Service {
             return try handleReplicationGet(bucket: bucket, requestId: req.id)
         }
 
+        if names.contains("object-lock") {
+            return try handleObjectLockGet(bucket: bucket, requestId: req.id)
+        }
+
         if names.contains("policy") {
             return try handlePolicyQuery(bucket: bucket, requestId: req.id)
         }
@@ -856,6 +862,18 @@ struct S3Service {
                 message: "The replication configuration was not found.", requestId: requestId)
         }
         return buildXMLResponse(data: Data(config.toXML().utf8))
+    }
+
+    /// Handles GET ?object-lock on a bucket. Matches S3: a 404
+    /// ObjectLockConfigurationNotFoundError for a bucket Object Lock was never enabled on.
+    static func handleObjectLockGet(bucket: Bucket?, requestId: String) throws -> Response {
+        guard let configuration = bucket?.objectLock else {
+            throw S3Error(
+                status: .notFound, code: "ObjectLockConfigurationNotFoundError",
+                message: "Object Lock configuration does not exist for this bucket",
+                requestId: requestId)
+        }
+        return buildXMLResponse(data: Data(configuration.toXML().utf8))
     }
 
     /// Handles GET ?lifecycle on a bucket. Matches S3: a 404 NoSuchLifecycleConfiguration
@@ -1139,17 +1157,23 @@ struct S3Service {
     /// Deleting a key that doesn't exist is treated as success, like S3.
     /// `expectedETag` is set by a replicated or outbox-replayed delete and names the generation
     /// it removes: a key re-created since then is a different object and is left alone.
+    /// `removal` says whether Object Lock applies (see `ObjectRemoval`): a refused delete throws
+    /// `ObjectLockedError` and removes nothing. Creating a delete marker in a versioned bucket is
+    /// never refused - a marker hides a locked version, it does not remove it.
     static func deleteObject(
         bucketName: String,
         key: String,
         versionId: String?,
         versioningStatus: VersioningStatus,
-        expectedETag: String? = nil
+        expectedETag: String? = nil,
+        removal: ObjectRemoval
     ) throws -> ObjectDeleteOutcome {
         if let versionId = versionId {
             do {
                 try ObjectFileHandler.deleteVersion(
-                    bucketName: bucketName, key: key, versionId: versionId)
+                    bucketName: bucketName, key: key, versionId: versionId, removal: removal)
+            } catch let locked as ObjectLockedError {
+                throw locked
             } catch {
                 // Version might not exist - S3 returns success anyway
             }
@@ -1171,21 +1195,28 @@ struct S3Service {
             // permanent-delete branch as truly non-versioned buckets, which hard-deleted every
             // historical version - a real, silent, irrecoverable data-loss divergence from S3.
             let deleteMarker = try ObjectFileHandler.createNullVersionDeleteMarker(
-                bucketName: bucketName, key: key)
+                bucketName: bucketName, key: key, removal: removal)
             return ObjectDeleteOutcome(versionId: deleteMarker.versionId, isDeleteMarker: true)
         }
 
         // Versioning has never been enabled for this bucket - genuinely permanent delete, and
         // (unlike the suspended case above) there's no version history to preserve: a bucket
         // that's never had versioning on can only ever have the one, current copy.
+        //
+        // Under the key lock, like every other removal: the plain file is also where the `null`
+        // version of a bucket that turned on versioning and Object Lock later lives, and its
+        // lock check must not race a retention being set on it.
         let path = ObjectFileHandler.storagePath(for: bucketName, key: key)
-        if FileManager.default.fileExists(atPath: path) {
+        try ObjectKeyLock.withLock(bucketName: bucketName, key: key) {
+            guard FileManager.default.fileExists(atPath: path) else { return }
             if let expectedETag,
                 let current = try? ObjectFileHandler.read(from: path, loadData: false).0,
                 current.etag != expectedETag
             {
-                return ObjectDeleteOutcome(versionId: nil, isDeleteMarker: false)
+                return
             }
+            try ObjectFileHandler.ensureRemovable(
+                at: path, bucketName: bucketName, key: key, removal: removal)
             try FileManager.default.removeItem(atPath: path)
             StorageStatsService.shared.noteChange(bucketName: bucketName)
             // Prune the now-empty folder so it doesn't linger as a phantom in the listing.

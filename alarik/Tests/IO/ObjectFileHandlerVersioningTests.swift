@@ -534,7 +534,8 @@ struct ObjectFileHandlerVersioningTests {
 
         // Delete version 1
         try ObjectFileHandler.deleteVersion(
-            bucketName: "test-bucket", key: "test-file.txt", versionId: versionId1)
+            bucketName: "test-bucket", key: "test-file.txt", versionId: versionId1,
+            removal: .delete(bypassGovernance: false))
 
         // Version 1 should be gone
         let path1 = ObjectFileHandler.versionedPath(
@@ -555,7 +556,8 @@ struct ObjectFileHandlerVersioningTests {
         #expect(throws: (any Error).self) {
             try ObjectFileHandler.deleteVersion(
                 bucketName: "test-bucket", key: "test-file.txt",
-                versionId: "00000000000000000000000000000000")
+                versionId: "00000000000000000000000000000000",
+                removal: .delete(bypassGovernance: false))
         }
     }
 
@@ -612,7 +614,8 @@ struct ObjectFileHandlerVersioningTests {
         // Versioning is now suspended, and the key is deleted with no explicit version ID -
         // exactly the S3-documented case that must only touch the "null" version.
         let marker = try ObjectFileHandler.createNullVersionDeleteMarker(
-            bucketName: "test-bucket", key: "test-file.txt")
+            bucketName: "test-bucket", key: "test-file.txt",
+            removal: .delete(bypassGovernance: false))
 
         #expect(marker.versionId == "null")
         #expect(marker.isDeleteMarker == true)
@@ -654,7 +657,8 @@ struct ObjectFileHandlerVersioningTests {
             bucketName: "test-bucket", key: "test-file.txt", versioningStatus: .suspended)
 
         _ = try ObjectFileHandler.createNullVersionDeleteMarker(
-            bucketName: "test-bucket", key: "test-file.txt")
+            bucketName: "test-bucket", key: "test-file.txt",
+            removal: .delete(bypassGovernance: false))
 
         let allVersions = try ObjectFileHandler.listVersions(
             bucketName: "test-bucket", key: "test-file.txt")
@@ -1119,7 +1123,9 @@ struct ObjectFileHandlerVersioningTests {
         let v1Path = ObjectFileHandler.versionedPath(for: "test-bucket", key: key, versionId: v1)
         let before = try fileIdentity(v1Path)
 
-        try ObjectFileHandler.deleteVersion(bucketName: "test-bucket", key: key, versionId: v2)
+        try ObjectFileHandler.deleteVersion(
+            bucketName: "test-bucket", key: key, versionId: v2,
+            removal: .delete(bypassGovernance: false))
 
         #expect(try ObjectFileHandler.getLatestVersionId(bucketName: "test-bucket", key: key) == v1)
         let after = try fileIdentity(v1Path)
@@ -1130,7 +1136,9 @@ struct ObjectFileHandlerVersioningTests {
         #expect(data == createTestData("v1"))
 
         // The last version gone: no pointer, no current object.
-        try ObjectFileHandler.deleteVersion(bucketName: "test-bucket", key: key, versionId: v1)
+        try ObjectFileHandler.deleteVersion(
+            bucketName: "test-bucket", key: key, versionId: v1,
+            removal: .delete(bypassGovernance: false))
         #expect(try ObjectFileHandler.getLatestVersionId(bucketName: "test-bucket", key: key) == nil)
         #expect(try ObjectFileHandler.readCurrentObject(bucketName: "test-bucket", key: key, loadData: false) == nil)
     }

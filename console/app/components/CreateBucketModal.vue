@@ -44,8 +44,17 @@ watch(open, (val) => {
 
 const state = reactive({
     name: "",
-    versioningEnabled: false
+    versioningEnabled: false,
+    objectLockEnabled: false,
 });
+
+// Object Lock protects versions, so it only exists on a versioned bucket.
+watch(
+    () => state.objectLockEnabled,
+    (enabled) => {
+        if (enabled) state.versioningEnabled = true;
+    }
+);
 
 async function submitForm(event: FormSubmitEvent<typeof state>) {
     event.preventDefault();
@@ -79,6 +88,13 @@ async function submitForm(event: FormSubmitEvent<typeof state>) {
             <UInput placeholder="Name your bucket" v-model="state.name" class="w-full" size="lg" variant="subtle" />
         </UFormField>
 
-        <USwitch v-model="state.versioningEnabled" size="lg" label="Versioning" description="Do you want to enable versioning for this Bucket?" />
+        <USwitch v-model="state.versioningEnabled" :disabled="state.objectLockEnabled" size="lg" label="Versioning" description="Do you want to enable versioning for this Bucket?" />
+
+        <USwitch
+            v-model="state.objectLockEnabled"
+            size="lg"
+            label="Object Lock"
+            description="Lets object versions be protected from deletion by a retention period or legal hold (WORM). Requires versioning, and cannot be turned off again."
+        />
     </FormModal>
 </template>

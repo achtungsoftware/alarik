@@ -56,6 +56,16 @@ final class ClusterReplicationTask: @unchecked Sendable, Codable {
     /// receiver compares before deleting. Nil for versioned deletes (a version id is unique) and
     /// for rows written before this field existed.
     var expectedETag: String?
+    /// For a `.delete` on behalf of a client: whether it bypasses governance retention, so the
+    /// target applies the same Object Lock rule the coordinator did. Nil for rows written
+    /// before this field existed.
+    var bypassGovernance: Bool?
+
+    /// What a `.delete` row removes on its target. A `.reclaim` only drops a copy the object no
+    /// longer needs, which Object Lock never refuses; every other delete is a real one.
+    var removal: ObjectRemoval {
+        reason == .reclaim ? .relocation : .delete(bypassGovernance: bypassGovernance ?? false)
+    }
 
     /// The node whose local mailbox directory this task's file lives in - the node that
     /// enqueued it (and holds the local copy to push), not `targetNodeId`. See the type's own
@@ -70,7 +80,8 @@ final class ClusterReplicationTask: @unchecked Sendable, Codable {
         targetNodeId: UUID,
         reason: Reason,
         ownerNodeId: UUID,
-        expectedETag: String? = nil
+        expectedETag: String? = nil,
+        bypassGovernance: Bool? = nil
     ) {
         self.id = UUID()
         self.bucketName = bucketName
@@ -85,6 +96,7 @@ final class ClusterReplicationTask: @unchecked Sendable, Codable {
         self.createdAt = Date()
         self.ownerNodeId = ownerNodeId
         self.expectedETag = expectedETag
+        self.bypassGovernance = bypassGovernance
     }
 }
 

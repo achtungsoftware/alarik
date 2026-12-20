@@ -213,7 +213,8 @@ struct InternalObjectCopyTests {
             try await createBucket(app, token: token, name: "marker-src", versioningEnabled: true)
             try putVersionedObject(bucket: "marker-src", key: "doc.txt", content: "one")
             let marker = try S3Service.deleteObject(
-                bucketName: "marker-src", key: "doc.txt", versionId: nil, versioningStatus: .enabled)
+                bucketName: "marker-src", key: "doc.txt", versionId: nil, versioningStatus: .enabled,
+                removal: .delete(bypassGovernance: false))
             #expect(marker.isDeleteMarker)
 
             try await copy(app, token: token, request(from: "doc.txt", to: "doc.txt", bucket: "marker-src", versionId: marker.versionId)) { res in

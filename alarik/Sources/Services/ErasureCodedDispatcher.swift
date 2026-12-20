@@ -56,11 +56,20 @@ enum ErasureCodedDispatcher {
                     // always this node's own shard directory - remove it directly rather than
                     // looping an HTTP DELETE through to itself. Whole-directory, not a specific
                     // index: a node only ever holds the one shard it's currently responsible for.
-                    ErasureCodedObjectHandler.removeShardDirectory(
-                        bucketName: row.bucketName, key: row.key, versionId: row.versionId,
-                        unlessETagDiffersFrom: row.expectedETag)
+                    try await app.threadPool.runIfActive {
+                        _ = try ErasureCodedObjectHandler.removeShardDirectory(
+                            bucketName: row.bucketName, key: row.key, versionId: row.versionId,
+                            unlessETagDiffersFrom: row.expectedETag, removal: row.removal)
+                    }
                 }
                 return .success
+            } catch is ObjectLockedError {
+                // This node's shard is under Object Lock and stays. Asking again would get the
+                // same answer, so the queued delete ends here.
+                app.logger.notice(
+                    "Dropping queued delete of version \(row.versionId ?? "null") of '\(row.key)': this node's shard is protected by Object Lock"
+                )
+                return .drop
             } catch {
                 return .failure(error)
             }

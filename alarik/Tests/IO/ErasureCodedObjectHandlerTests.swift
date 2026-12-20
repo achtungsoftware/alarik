@@ -448,7 +448,9 @@ struct ErasureCodedObjectHandlerTests {
 
         // Deleting the plain version repoints at the erasure-coded one, which the listing then
         // serves from its shard header - as current, whatever the header's flag says.
-        try ObjectFileHandler.deleteVersion(bucketName: bucket, key: key, versionId: v2)
+        try ObjectFileHandler.deleteVersion(
+            bucketName: bucket, key: key, versionId: v2,
+            removal: .delete(bypassGovernance: false))
         #expect(try ObjectFileHandler.getLatestVersionId(bucketName: bucket, key: key) == "v1")
         let (afterDelete, _, _, _) = try ObjectFileHandler.listObjects(bucketName: bucket)
         #expect(afterDelete.map(\.versionId) == ["v1"])

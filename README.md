@@ -43,6 +43,7 @@ The goal: a self-hosted, high-speed S3 system built for today’s workloads, wit
 | Core object operations | Put, Get, Head, Delete, Copy, multi-object delete |
 | Multipart uploads | Create, upload part, complete, abort, list parts/uploads |
 | Bucket versioning | Enabled/suspended, version listing, delete markers |
+| Object Lock (WORM) | Governance/compliance retention, legal hold, bucket default retention, governance bypass |
 | Conditional requests | `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` |
 | Range reads | Including suffix ranges, correct `416` semantics |
 | Presigned URLs | Query-string (SigV4) auth, up to 7-day expiry |
@@ -63,6 +64,7 @@ The goal: a self-hosted, high-speed S3 system built for today’s workloads, wit
 | Bucket & folder stats | On-demand size and object count |
 | Metadata editing | Content-Type and custom metadata, in place, without re-uploading |
 | Object versioning UI | Browse, preview, download, and delete individual versions |
+| Object Lock | Enable at bucket creation, see each version's retention and legal hold |
 | Shared links | Time-limited, unauthenticated public links to an object |
 | Admin dashboard | Live CPU/RAM/traffic charts, storage stats, user & bucket management |
 
