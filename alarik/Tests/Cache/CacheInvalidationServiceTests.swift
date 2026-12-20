@@ -102,6 +102,38 @@ struct CacheInvalidationServiceTests {
         }
     }
 
+    @Test("a message about a node reaches that node even once it has left the live set")
+    func nodeMessagesReachTheirSubject() async throws {
+        let (selfId, peerId, drainedId) = (UUID(), UUID(), UUID())
+        func node(_ id: UUID, _ status: ClusterNode.Status) -> ClusterNodeInfo {
+            ClusterNodeInfo(id: id, address: "http://\(id).internal", status: status, lastHeartbeatAt: Date())
+        }
+        // As `drainNode` leaves the cache just before it broadcasts: the subject already draining.
+        await ClusterNodeCache.shared.load(initialData: [
+            node(selfId, .active), node(peerId, .active), node(drainedId, .draining),
+        ])
+
+        func recipients(_ cache: String, key: UUID) async -> Set<UUID> {
+            Set(
+                await CacheInvalidationService.recipients(
+                    cache: cache, key: key.uuidString, selfNodeId: selfId
+                ).map(\.id))
+        }
+
+        // The drain's own message is what regressed: the drained node has to be told.
+        #expect(
+            await recipients(CacheInvalidationService.clusterNodeStatusCache, key: drainedId)
+                == [peerId, drainedId])
+        #expect(await recipients("clusterNode", key: drainedId) == [peerId, drainedId])
+        // Never back to the sender, and no duplicate for a subject that is live anyway.
+        #expect(await recipients(CacheInvalidationService.clusterNodeStatusCache, key: selfId) == [peerId])
+        #expect(await recipients(CacheInvalidationService.clusterNodeStatusCache, key: peerId) == [peerId])
+        // Any other cache's key is not a node id, even when it happens to parse as one.
+        #expect(await recipients("bucketVersioning", key: drainedId) == [peerId])
+
+        await ClusterNodeCache.shared.load(initialData: [])
+    }
+
     @Test("a clusterNodeOffline message marks the node unreachable without touching its standing")
     func offlineMessageMarksNode() async throws {
         try await withApp { app in

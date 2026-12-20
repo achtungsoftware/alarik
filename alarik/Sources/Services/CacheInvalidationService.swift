@@ -112,24 +112,34 @@ enum CacheInvalidationService {
         await broadcastToPeers(app: app, cache: cache, op: op, key: key, nodeInfo: nodeInfo)
     }
 
+    /// The caches whose `key` is a node id - a message about a node, which that node must get.
+    private static let nodeSubjectCaches: Set<String> = ["clusterNode", clusterNodeStatusCache]
+
+    /// Who a broadcast goes to: every live peer, plus - for a message about a node - that node.
+    ///
+    /// The subject of a drain is already out of `activeNodes()` by the time its status message
+    /// is sent, so without the explicit addition the one node the change is FOR never hears of
+    /// it. It then learns its standing only from its next heartbeat's read of its own record,
+    /// which starts no rebalance walk - so a drained node that did not happen to field the drain
+    /// request itself kept every shard it held, indefinitely.
+    static func recipients(cache: String, key: String, selfNodeId: UUID) async -> [ClusterNodeInfo] {
+        var peers = await ClusterNodeCache.shared.activeNodes().filter { $0.id != selfNodeId }
+        if nodeSubjectCaches.contains(cache), let subjectId = UUID(uuidString: key),
+            subjectId != selfNodeId, !peers.contains(where: { $0.id == subjectId }),
+            let subject = await ClusterNodeCache.shared.get(id: subjectId)
+        {
+            peers.append(subject)
+        }
+        return peers
+    }
+
     private static func broadcastToPeers(
         app: Application, cache: String, op: CacheInvalidationMessage.Op, key: String,
         nodeInfo: InternalClusterMetadataController.ClusterMemberWire?
     ) async {
         guard let config = app.storage[ClusterConfigurationKey.self] else { return }
         let message = CacheInvalidationMessage(cache: cache, op: op, key: key, nodeInfo: nodeInfo)
-        var peers = await ClusterNodeCache.shared.activeNodes().filter { $0.id != config.nodeId }
-
-        // A `clusterNode` broadcast's subject (e.g. a drain target) is already filtered out of
-        // `activeNodes()` above by the time this runs - always include it explicitly, sourced
-        // from the full membership, or the one node the status change is actually FOR would
-        // never receive it.
-        if cache == "clusterNode", let subjectId = UUID(uuidString: key), subjectId != config.nodeId,
-            !peers.contains(where: { $0.id == subjectId }),
-            let subject = await ClusterNodeCache.shared.get(id: subjectId)
-        {
-            peers.append(subject)
-        }
+        let peers = await recipients(cache: cache, key: key, selfNodeId: config.nodeId)
 
         guard !peers.isEmpty else { return }
         await withTaskGroup(of: Void.self) { group in
