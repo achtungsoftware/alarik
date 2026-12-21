@@ -208,9 +208,11 @@ struct ListAllMyBucketsResultDTO: Encodable {
 }
 
 extension ListAllMyBucketsResultDTO {
-    static func s3XMLContainer(_ buckets: [Bucket]) throws -> Data {
+    static func s3XMLContainer(
+        _ buckets: [Bucket], owner: Owner
+    ) throws -> Data {
         let result = ListAllMyBucketsResultDTO(
-            owner: .init(id: "vapor-user", displayName: "vapor-user"),
+            owner: owner,
             buckets: .init(
                 bucket: buckets.map { bucket in
                     let formatter = ISO8601DateFormatter()
