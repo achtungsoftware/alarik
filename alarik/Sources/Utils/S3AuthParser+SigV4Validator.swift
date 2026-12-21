@@ -277,6 +277,24 @@ struct SigV4Validator {
                 .contains("chunked") == true
     }
 
+    /// What a signed `content-length` stands for when the header itself did not arrive: `0`, for
+    /// a request without a body - which is all an absent `Content-Length` (with no
+    /// `Transfer-Encoding`) can mean on a request (RFC 9112 section 6.3). Nil when there is a body,
+    /// so nothing but a genuinely empty request is ever read this way.
+    ///
+    /// The AWS CRT client - what `aws s3 rm` and `aws s3 sync --delete` run on - sends and signs
+    /// `Content-Length: 0` on a DELETE. HTTP clients and proxies are free to drop that header
+    /// from a bodiless GET/HEAD/DELETE, and the one a node forwards requests to its peers with
+    /// (AsyncHTTPClient) always does: every such delete that landed on a node not responsible for
+    /// the key was answered `SignatureDoesNotMatch` by the peer it was forwarded to, after the
+    /// entry node had accepted the very same signature.
+    static func impliedContentLength(of request: Request) -> String? {
+        guard (request.body.data?.readableBytes ?? 0) == 0, !hasUnbufferedBody(request) else {
+            return nil
+        }
+        return "0"
+    }
+
     static func authenticateRequest(for req: Request) async throws -> S3AuthInfo {
         let authInfo: S3AuthInfo = try S3AuthParser.parse(request: req)
 
@@ -641,10 +659,15 @@ struct SigV4Validator {
 
         for header in sortedHeaders {
             // O(1) lookups instead of O(n) case-insensitive scans
-            let values =
+            var values =
                 headerLookup[header]
                 ?? queryLookup[header].map { [$0] }
                 ?? []
+            if values.isEmpty, header == "content-length",
+                let implied = Self.impliedContentLength(of: request)
+            {
+                values = [implied]
+            }
             let processed = values.map { value -> String in
                 let trimmed = value.trimmingCharacters(in: .whitespaces)
                 return collapseWhitespace(trimmed)

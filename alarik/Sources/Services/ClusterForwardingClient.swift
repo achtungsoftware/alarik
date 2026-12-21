@@ -91,6 +91,12 @@ enum ClusterForwardingClient {
         // (an unknown length switches to chunked Transfer-Encoding and drops `Content-Length`,
         // which broke signature verification on every forwarded-to node - see issue #22). It's
         // removed now only so AsyncHTTPClient re-adds a single canonical copy from the length.
+        //
+        // A bodiless request is the one case that cannot be replayed exactly: AsyncHTTPClient
+        // never puts `Content-Length: 0` on a GET/HEAD/DELETE, whatever is set here. A client
+        // that signed one (the AWS CRT client does, on DELETE) is still verified on the peer,
+        // which reads the absent header as the 0 it has to be - `SigV4Validator
+        // .impliedContentLength`.
         let signedContentLength = req.headers.first(name: .contentLength).flatMap(Int64.init)
         outbound.headers.remove(name: .contentLength)
         outbound.headers.replaceOrAdd(

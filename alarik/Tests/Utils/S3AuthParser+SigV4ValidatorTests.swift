@@ -594,6 +594,75 @@ struct AdditionalS3AuthTests {
         }
     }
 
+    @Test("A signed Content-Length: 0 still verifies when the header was dropped on the way")
+    func testValidateSignedZeroContentLengthDropped() async throws {
+        try await withApp { app in
+            let accessKey = "AKIAIOSFODNN7EXAMPLE"
+            let secretKey = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            let (fullDate, date) = currentAWSDateStrings()
+            let path = "/bucket/folder/key.txt"
+
+            // Signed by hand, to the SigV4 spec, as the AWS CRT client signs a DELETE: an
+            // explicit zero length among the signed headers. (Soto's signer, used elsewhere in
+            // this suite, leaves `content-length` out - the case that always worked.)
+            let signedHeaderNames = "content-length;host;x-amz-content-sha256;x-amz-date"
+            let canonicalRequest = [
+                "DELETE", path, "",
+                "content-length:0", "host:localhost:8091",
+                "x-amz-content-sha256:UNSIGNED-PAYLOAD", "x-amz-date:\(fullDate)", "",
+                signedHeaderNames, "UNSIGNED-PAYLOAD",
+            ].joined(separator: "\n")
+            func hmac(_ key: Data, _ message: String) -> Data {
+                Data(HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: key)))
+            }
+            let scope = "\(date)/us-east-1/s3/aws4_request"
+            let stringToSign = [
+                "AWS4-HMAC-SHA256", fullDate, scope,
+                SHA256.hash(data: Data(canonicalRequest.utf8)).hexString(),
+            ].joined(separator: "\n")
+            let signingKey = ["us-east-1", "s3", "aws4_request"].reduce(
+                hmac(Data("AWS4\(secretKey)".utf8), date)
+            ) { hmac($0, $1) }
+            let signature = hmac(signingKey, stringToSign).map { String(format: "%02x", $0) }.joined()
+
+            func request(contentLength: String?, body: String? = nil) -> Request {
+                let req = Request(
+                    application: app, method: .DELETE, url: URI(string: path),
+                    collectedBody: body.map { ByteBuffer(string: $0) },
+                    on: app.eventLoopGroup.next())
+                req.headers.add(name: "host", value: "localhost:8091")
+                req.headers.add(name: "x-amz-date", value: fullDate)
+                req.headers.add(name: "x-amz-content-sha256", value: "UNSIGNED-PAYLOAD")
+                req.headers.add(
+                    name: "authorization",
+                    value:
+                        "AWS4-HMAC-SHA256 Credential=\(accessKey)/\(scope), SignedHeaders=\(signedHeaderNames), Signature=\(signature)"
+                )
+                if let contentLength { req.headers.add(name: "content-length", value: contentLength) }
+                return req
+            }
+            func isValid(_ req: Request) throws -> Bool {
+                try SigV4Validator(secretKey: secretKey)
+                    .validate(request: req, authInfo: try S3AuthParser.parse(request: req))
+            }
+
+            // As sent, and as a peer sees it after a forward: the header gone, nothing else
+            // changed. Both are the request the client signed.
+            let asSent = try isValid(request(contentLength: "0"))
+            let headerDropped = try isValid(request(contentLength: nil))
+            #expect(asSent)
+            #expect(headerDropped)
+
+            // A different length is a different request, header present or not...
+            let otherLength = try isValid(request(contentLength: "9"))
+            #expect(!otherLength)
+            // ...and only an empty request is read as zero: with a body and no header there is
+            // no telling what length was signed, so that stays a mismatch.
+            let droppedWithBody = try isValid(request(contentLength: nil, body: "not empty"))
+            #expect(!droppedWithBody)
+        }
+    }
+
     @Test("Validate request time more than 15 minutes skewed is rejected")
     func testValidateRequestTimeTooSkewed() async throws {
         try await withApp { app in
