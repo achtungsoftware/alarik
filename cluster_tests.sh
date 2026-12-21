@@ -31,7 +31,9 @@ CLUSTER_EC_PARITY_SHARDS=2
 ACCESS_KEY="AKIAIOSFODNN7EXAMPLE"
 SECRET_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
-LOG_DIR=$(mktemp -d)
+# Overridable so a caller (run_all_tests.sh, and through it CI) can collect the node logs.
+LOG_DIR="${ALARIK_TEST_LOG_DIR:-$(mktemp -d)}"
+mkdir -p "$LOG_DIR"
 declare -a PIDS=()
 declare -a PORTS=()
 declare -a ENDPOINTS=()
@@ -92,6 +94,16 @@ restart_node() {
     local i=$1
     local extra_env="${2:-}"
     local port="${PORTS[$i]}"
+    # A node is restarted several times over the run. Keep each earlier life's log under a
+    # numbered name instead of overwriting it: when a late test fails, the answer is usually in
+    # what a node logged before its last restart. `node-$i-restart.log` stays the current life,
+    # which is what the tests below grep.
+    local restart_log="$LOG_DIR/node-$i-restart.log"
+    if [ -f "$restart_log" ]; then
+        local life=1
+        while [ -f "$LOG_DIR/node-$i-restart.$life.log" ]; do life=$((life + 1)); done
+        mv "$restart_log" "$LOG_DIR/node-$i-restart.$life.log"
+    fi
     (
         cd "${STATE_DIRS[$i]}" \
             && JWT="$JWT_SECRET" \
@@ -101,7 +113,7 @@ restart_node() {
                 CLUSTER_EC_DATA_SHARDS="$CLUSTER_EC_DATA_SHARDS" \
                 CLUSTER_EC_PARITY_SHARDS="$CLUSTER_EC_PARITY_SHARDS" \
                 exec env $extra_env "$BINARY" serve --hostname 127.0.0.1 --port "$port"
-    ) >"$LOG_DIR/node-$i-restart.log" 2>&1 &
+    ) >"$restart_log" 2>&1 &
     PIDS[$i]="$!"
 
     local up=0

@@ -7,6 +7,7 @@ on:
     branches: [ "master" ]
 
 jobs:
+  # Unit tests.
   build:
     runs-on: xcode-27
 
@@ -19,3 +20,86 @@ jobs:
     - name: Run tests
       working-directory: alarik
       run: swift test --no-parallel
+
+  # Builds the server once for the end-to-end suites below, so the five of them share one
+  # compile instead of each paying for its own.
+  server:
+    runs-on: xcode-27
+    timeout-minutes: 30
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install isa-l
+      run: brew install isa-l
+    - name: Build server
+      working-directory: alarik
+      run: swift build
+    # A tarball, not the bare file: an artifact upload drops the executable bit. The resource
+    # bundles SwiftPM puts next to the binary travel with it.
+    - name: Package server
+      working-directory: alarik/.build/debug
+      run: tar -czf "$RUNNER_TEMP/alarik-debug.tar.gz" Alarik *.bundle
+    - uses: actions/upload-artifact@v4
+      with:
+        name: alarik-debug
+        path: ${{ runner.temp }}/alarik-debug.tar.gz
+        retention-days: 1
+
+  # The end-to-end suites: real server processes driven by real S3 clients, one job per suite
+  # so they run side by side and each reports on its own. Same entry point as a local run
+  # (`./run_all_tests.sh <suite>`).
+  e2e:
+    needs: server
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: aws
+            tools: aws jq
+          - suite: rclone
+            tools: rclone
+          - suite: mc
+            tools: mc jq
+          - suite: replication
+            tools: aws jq
+          - suite: cluster
+            tools: aws jq
+    name: e2e (${{ matrix.suite }})
+
+    steps:
+    - uses: actions/checkout@v4
+    # isa-l is a runtime dependency too: the debug binary links the dylib dynamically. The
+    # clients are only installed when the runner image does not already ship them.
+    - name: Install tools
+      run: |
+        brew install isa-l
+        for tool in ${{ matrix.tools }}; do
+          command -v "$tool" >/dev/null && continue
+          case "$tool" in
+            aws) brew install awscli ;;
+            mc) brew install minio-mc ;;
+            *) brew install "$tool" ;;
+          esac
+        done
+    - uses: actions/download-artifact@v4
+      with:
+        name: alarik-debug
+        path: ${{ runner.temp }}
+    - name: Unpack server
+      run: |
+        mkdir -p alarik/.build/debug
+        tar -xzf "$RUNNER_TEMP/alarik-debug.tar.gz" -C alarik/.build/debug
+    - name: Run ${{ matrix.suite }} suite
+      env:
+        ALARIK_TEST_LOG_DIR: ${{ runner.temp }}/test-logs
+      run: ./run_all_tests.sh --no-build ${{ matrix.suite }}
+    # The scripts print which test failed; why it failed is in the server and node logs.
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: e2e-logs-${{ matrix.suite }}
+        path: ${{ runner.temp }}/test-logs
+        retention-days: 7

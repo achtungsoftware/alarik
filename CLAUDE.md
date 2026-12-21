@@ -21,7 +21,7 @@ swift test --no-parallel                     # full unit suite (same as ./test.s
 swift test --no-parallel --filter "S3ControllerTests"   # single suite
 ```
 
-**Always pass `--no-parallel`.** Tests share on-disk state (`Storage/buckets`, `Storage/multipart`) process-wide, so parallel runs interfere. This holds for filtered runs too. CI (`.github/workflows/swift.yml`, macOS) runs exactly this.
+**Always pass `--no-parallel`.** Tests share on-disk state (`Storage/buckets`, `Storage/multipart`) process-wide, so parallel runs interfere. This holds for filtered runs too.
 
 Requires `isa-l` for the `CISAL` system library target: `brew install isa-l` (macOS) / `libisal-dev` (Debian).
 
@@ -29,12 +29,15 @@ End-to-end suites (run from repo root; each needs a `swift build` first and port
 
 ```bash
 ./run_all_tests.sh        # everything, ~20 min: unit + aws + rclone + mc + replication + cluster
+./run_all_tests.sh aws mc # only the suites named (unit, aws, rclone, mc, replication, cluster)
 bash aws_cli_tests.sh     # needs a server already running on :8080
 ./replication_tests.sh    # starts its own 2 instances (:8081/:8082)
 ./cluster_tests.sh        # starts its own 4 instances (:8091+), k=2/m=2
 ```
 
-`run_all_tests.sh` starts each S3 suite against a freshly built binary in a temp state dir, so it never touches the repo's `Storage/`. Preflight requires `swift aws rclone mc jq`.
+`run_all_tests.sh` starts each S3 suite against a freshly built binary in a temp state dir, so it never touches the repo's `Storage/`. Preflight requires the tools of the suites selected (`swift aws rclone mc jq` for all of them).
+
+CI (`.github/workflows/swift.yml`, macOS) runs the whole battery on every push: the unit suite in one job, and each end-to-end suite as its own job through `./run_all_tests.sh --no-build <suite>`, against a server binary a shared job built once. A failed suite uploads its server and node logs as an artifact. A new suite goes into `run_all_tests.sh` and the workflow's matrix, so local and CI runs stay the same code path.
 
 Running a server by hand:
 

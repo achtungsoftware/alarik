@@ -36,7 +36,9 @@ TARGET_REGION="eu-west-1"
 ACCESS_KEY="AKIAIOSFODNN7EXAMPLE"
 SECRET_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 
-LOG_DIR=$(mktemp -d)
+# Overridable so a caller (run_all_tests.sh, and through it CI) can collect the node logs.
+LOG_DIR="${ALARIK_TEST_LOG_DIR:-$(mktemp -d)}"
+mkdir -p "$LOG_DIR"
 SOURCE_PID=""
 TARGET_PID=""
 SOURCE_TOKEN=""

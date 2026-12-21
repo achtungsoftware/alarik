@@ -1,27 +1,63 @@
 #!/bin/bash
 
-# Runs the entire Alarik test battery and prints a final scoreboard:
+# Runs the Alarik test battery and prints a final scoreboard. The suites, by the name each is
+# selected with:
 #
-#   1. Swift unit tests          (swift test --no-parallel)
-#   2. AWS CLI S3 tests          (aws_cli_tests.sh)
-#   3. rclone S3 tests           (rclone_tests.sh)
-#   4. MinIO client (mc) tests   (mc_tests.sh)
-#   5. Bucket replication tests  (replication_tests.sh - 2 real server instances)
-#   6. Cluster tests             (cluster_tests.sh - 4 real instances, no external database)
+#   unit         Swift unit tests          (swift test --no-parallel)
+#   aws          AWS CLI S3 tests          (aws_cli_tests.sh)
+#   rclone       rclone S3 tests           (rclone_tests.sh)
+#   mc           MinIO client (mc) tests   (mc_tests.sh)
+#   replication  Bucket replication tests  (replication_tests.sh - 2 real server instances)
+#   cluster      Cluster tests             (cluster_tests.sh - 4 real instances, no external database)
 #
-# The S3 test suites run against a freshly built server that is started with a
-# clean, temporary state directory (empty database + storage) per suite, so
-# runs are idempotent and never touch the repo's working state.
+# The S3 client suites (aws, rclone, mc) each run against a freshly built server that is started
+# with a clean, temporary state directory, so runs are idempotent and never touch the repo's
+# working state.
 #
-# Usage: ./run_all_tests.sh
+# Usage: ./run_all_tests.sh [--no-build] [suite ...]
+#
+#   No suite named means all of them. `./run_all_tests.sh cluster` runs only that one - this is
+#   also how CI runs each suite as its own job (.github/workflows/swift.yml).
+#
+#   --no-build   Use the server binary that is already there instead of building it. For CI,
+#                where one job builds the binary and the suite jobs download it: a `swift build`
+#                in a fresh checkout would compile everything again. Locally, leave it off - a
+#                stale binary tests yesterday's code.
+#
+#   ALARIK_TEST_LOG_DIR   Where the logs go (default: a new temporary directory).
 
 set -u
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PACKAGE_DIR="$ROOT/alarik"
 BINARY="$PACKAGE_DIR/.build/debug/Alarik"
-LOG_DIR=$(mktemp -d)
+LOG_DIR="${ALARIK_TEST_LOG_DIR:-$(mktemp -d)}"
 SERVER_PID=""
+
+ALL_SUITES="unit aws rclone mc replication cluster"
+
+# ── Arguments ──────────────────────────────────────────────────────────────────
+BUILD=1
+SELECTED=""
+for arg in "$@"; do
+    case "$arg" in
+        --no-build) BUILD=0 ;;
+        unit | aws | rclone | mc | replication | cluster) SELECTED="$SELECTED $arg" ;;
+        *)
+            echo "ERROR: unknown argument '$arg'"
+            echo "Usage: ./run_all_tests.sh [--no-build] [suite ...]   (suites: $ALL_SUITES)"
+            exit 2
+            ;;
+    esac
+done
+[ -n "$SELECTED" ] || SELECTED="$ALL_SUITES"
+
+wants() {
+    case " $SELECTED " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 # Suite bookkeeping
 SUITE_NAMES=()
@@ -69,156 +105,134 @@ start_fresh_server() {
     return 1
 }
 
+# Counts a script suite's PASS:/FAIL: lines, prints the failures and records the result. A
+# failure is printed with the indented lines under it: that is where the scripts put what they
+# saw, and in CI this output is the first (often the only) thing anyone reads.
+#   $1 = scoreboard name, $2 = log file, $3 = the script's exit status
+report_script_suite() {
+    local name=$1 log=$2 status=$3
+    local result="PASS"
+    [ "$status" -eq 0 ] || result="FAIL"
+    local passes fails
+    passes=$(grep -c "^PASS:" "$log")
+    fails=$(grep -c "^FAIL:" "$log")
+    echo "$result: $passes passed, $fails failed"
+    if [ "$fails" -gt 0 ]; then
+        awk '/^FAIL:/ { shown = 1; print "  " $0; next }
+             shown && /^  / { print "  " $0; next }
+             { shown = 0 }' "$log"
+    elif [ "$result" == "FAIL" ]; then
+        # Failed without reporting a single FAIL: line - it stopped before its tests ran.
+        tail -20 "$log" | sed 's/^/  /'
+    fi
+    record "$name" "$result" "$passes passed, $fails failed"
+}
+
+# A suite that needs one server on :8080, started here with clean state.
+#   $1 = suite id, $2 = scoreboard name, $3 = script
+run_client_suite() {
+    local id=$1 name=$2 script=$3
+    echo "--- $name ---"
+    if start_fresh_server "$id"; then
+        (cd "$ROOT" && bash "$script") > "$LOG_DIR/$id-tests.log" 2>&1
+        report_script_suite "$name" "$LOG_DIR/$id-tests.log" $?
+    else
+        record "$name" "FAIL" "server did not start"
+    fi
+    stop_server
+    echo ""
+}
+
+# A suite that starts and stops its own server processes. Its node logs go under ours, so one
+# directory holds everything worth keeping from a failed run.
+#   $1 = suite id, $2 = scoreboard name, $3 = script
+run_standalone_suite() {
+    local id=$1 name=$2 script=$3
+    echo "--- $name ---"
+    (cd "$ROOT" && ALARIK_TEST_LOG_DIR="$LOG_DIR/$id" bash "$script") > "$LOG_DIR/$id-tests.log" 2>&1
+    report_script_suite "$name" "$LOG_DIR/$id-tests.log" $?
+    echo ""
+}
+
+mkdir -p "$LOG_DIR"
+
 echo "==============================================="
-echo " Alarik full test battery"
-echo " Logs: $LOG_DIR"
+echo " Alarik test battery"
+echo " Suites:$(echo " $SELECTED" | tr -s ' ')"
+echo " Logs:   $LOG_DIR"
 echo "==============================================="
 echo ""
 
 # ── Preflight ──────────────────────────────────────────────────────────────────
+# Only what the selected suites actually use.
 MISSING=""
-command -v swift >/dev/null || MISSING="$MISSING swift"
-command -v aws >/dev/null || MISSING="$MISSING aws"
-command -v rclone >/dev/null || MISSING="$MISSING rclone"
-command -v mc >/dev/null || MISSING="$MISSING mc"
-command -v jq >/dev/null || MISSING="$MISSING jq"
+need() { command -v "$1" >/dev/null || MISSING="$MISSING $1"; }
+if [ "$BUILD" -eq 1 ] || wants unit; then need swift; fi
+if wants aws || wants replication || wants cluster; then need aws; need jq; fi
+if wants rclone; then need rclone; fi
+if wants mc; then need mc; need jq; fi
 if [ -n "$MISSING" ]; then
     echo "ERROR: missing required tools:$MISSING"
     exit 1
 fi
 
-if lsof -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "ERROR: something is already listening on port 8080 - stop it first."
-    exit 1
+if wants aws || wants rclone || wants mc; then
+    if lsof -iTCP:8080 -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "ERROR: something is already listening on port 8080 - stop it first."
+        exit 1
+    fi
 fi
 
-# ── 1. Build ───────────────────────────────────────────────────────────────────
-echo "--- Building (debug + tests) ---"
-if (cd "$PACKAGE_DIR" && swift build --build-tests) > "$LOG_DIR/build.log" 2>&1; then
-    echo "Build OK"
-    record "Build" "PASS" ""
-else
-    echo "BUILD FAILED - see $LOG_DIR/build.log"
-    tail -20 "$LOG_DIR/build.log"
-    record "Build" "FAIL" "see build.log"
-    # Nothing else can run without a build
+# ── Build ──────────────────────────────────────────────────────────────────────
+if [ "$BUILD" -eq 1 ]; then
+    # The test bundle is only worth compiling when the unit suite will run it.
+    BUILD_COMMAND="swift build"
+    wants unit && BUILD_COMMAND="swift build --build-tests"
+    echo "--- Building ($BUILD_COMMAND) ---"
+    if (cd "$PACKAGE_DIR" && $BUILD_COMMAND) > "$LOG_DIR/build.log" 2>&1; then
+        echo "Build OK"
+        record "Build" "PASS" ""
+    else
+        echo "BUILD FAILED - see $LOG_DIR/build.log"
+        tail -20 "$LOG_DIR/build.log"
+        # Nothing else can run without a build
+        echo ""
+        echo "=== Scoreboard ==="
+        echo "Build: FAIL"
+        exit 1
+    fi
     echo ""
-    echo "=== Scoreboard ==="
-    echo "Build: FAIL"
+elif [ ! -x "$BINARY" ] && { wants aws || wants rclone || wants mc || wants replication || wants cluster; }; then
+    echo "ERROR: --no-build was given, but there is no server binary at $BINARY"
     exit 1
 fi
-echo ""
 
-# ── 2. Swift unit tests ────────────────────────────────────────────────────────
-echo "--- Swift unit tests (swift test --no-parallel) ---"
-if (cd "$PACKAGE_DIR" && swift test --no-parallel) > "$LOG_DIR/swift-tests.log" 2>&1; then
-    SWIFT_SUMMARY=$(grep -Eo "Test run with [0-9]+ tests in [0-9]+ suites passed" "$LOG_DIR/swift-tests.log" | tail -1)
-    echo "OK: ${SWIFT_SUMMARY:-passed}"
-    record "Swift unit tests" "PASS" "${SWIFT_SUMMARY:-}"
-else
-    echo "FAILED - see $LOG_DIR/swift-tests.log"
-    grep -E "failed" "$LOG_DIR/swift-tests.log" | tail -10
-    record "Swift unit tests" "FAIL" "see swift-tests.log"
-fi
-echo ""
-
-# ── 3. AWS CLI S3 tests ────────────────────────────────────────────────────────
-echo "--- AWS CLI S3 tests ---"
-if start_fresh_server "aws"; then
-    if (cd "$ROOT" && bash aws_cli_tests.sh) > "$LOG_DIR/aws-tests.log" 2>&1; then
-        AWS_RESULT="PASS"
+# ── Swift unit tests ───────────────────────────────────────────────────────────
+if wants unit; then
+    echo "--- Swift unit tests (swift test --no-parallel) ---"
+    if (cd "$PACKAGE_DIR" && swift test --no-parallel) > "$LOG_DIR/swift-tests.log" 2>&1; then
+        SWIFT_SUMMARY=$(grep -Eo "Test run with [0-9]+ tests in [0-9]+ suites passed" "$LOG_DIR/swift-tests.log" | tail -1)
+        echo "OK: ${SWIFT_SUMMARY:-passed}"
+        record "Swift unit tests" "PASS" "${SWIFT_SUMMARY:-}"
     else
-        AWS_RESULT="FAIL"
+        echo "FAILED - see $LOG_DIR/swift-tests.log"
+        grep -E "failed" "$LOG_DIR/swift-tests.log" | tail -10
+        record "Swift unit tests" "FAIL" "see swift-tests.log"
     fi
-    AWS_PASSES=$(grep -c "^PASS:" "$LOG_DIR/aws-tests.log")
-    AWS_FAILS=$(grep -c "^FAIL:" "$LOG_DIR/aws-tests.log")
-    echo "$AWS_RESULT: $AWS_PASSES passed, $AWS_FAILS failed"
-    if [ "$AWS_FAILS" -gt 0 ]; then
-        grep "^FAIL:" "$LOG_DIR/aws-tests.log" | sed 's/^/  /'
-    fi
-    record "AWS CLI S3 tests" "$AWS_RESULT" "$AWS_PASSES passed, $AWS_FAILS failed"
-else
-    record "AWS CLI S3 tests" "FAIL" "server did not start"
+    echo ""
 fi
-echo ""
 
-# ── 4. rclone S3 tests ─────────────────────────────────────────────────────────
-echo "--- rclone S3 tests ---"
-if start_fresh_server "rclone"; then
-    if (cd "$ROOT" && bash rclone_tests.sh) > "$LOG_DIR/rclone-tests.log" 2>&1; then
-        RCLONE_RESULT="PASS"
-    else
-        RCLONE_RESULT="FAIL"
-    fi
-    RCLONE_PASSES=$(grep -c "^PASS:" "$LOG_DIR/rclone-tests.log")
-    RCLONE_FAILS=$(grep -c "^FAIL:" "$LOG_DIR/rclone-tests.log")
-    echo "$RCLONE_RESULT: $RCLONE_PASSES passed, $RCLONE_FAILS failed"
-    if [ "$RCLONE_FAILS" -gt 0 ]; then
-        grep "^FAIL:" "$LOG_DIR/rclone-tests.log" | sed 's/^/  /'
-    fi
-    record "rclone S3 tests" "$RCLONE_RESULT" "$RCLONE_PASSES passed, $RCLONE_FAILS failed"
-else
-    record "rclone S3 tests" "FAIL" "server did not start"
-fi
-stop_server
-echo ""
+# ── S3 client suites, one fresh server each ────────────────────────────────────
+wants aws && run_client_suite "aws" "AWS CLI S3 tests" aws_cli_tests.sh
+wants rclone && run_client_suite "rclone" "rclone S3 tests" rclone_tests.sh
+wants mc && run_client_suite "mc" "MinIO client (mc) tests" mc_tests.sh
 
-# ── 5. MinIO client (mc) tests ──────────────────────────────────────────────────
-echo "--- MinIO client (mc) S3 tests ---"
-if start_fresh_server "mc"; then
-    if (cd "$ROOT" && bash mc_tests.sh) > "$LOG_DIR/mc-tests.log" 2>&1; then
-        MC_RESULT="PASS"
-    else
-        MC_RESULT="FAIL"
-    fi
-    MC_PASSES=$(grep -c "^PASS:" "$LOG_DIR/mc-tests.log")
-    MC_FAILS=$(grep -c "^FAIL:" "$LOG_DIR/mc-tests.log")
-    echo "$MC_RESULT: $MC_PASSES passed, $MC_FAILS failed"
-    if [ "$MC_FAILS" -gt 0 ]; then
-        grep "^FAIL:" "$LOG_DIR/mc-tests.log" | sed 's/^/  /'
-    fi
-    record "MinIO client (mc) tests" "$MC_RESULT" "$MC_PASSES passed, $MC_FAILS failed"
-else
-    record "MinIO client (mc) tests" "FAIL" "server did not start"
-fi
-stop_server
-echo ""
-
-# ── 6. Bucket replication tests ─────────────────────────────────────────────────
-# Unlike the suites above, this one manages its own two server processes (a real
-# source + target instance, on ports 8081/8082)
-echo "--- Bucket replication tests (2 real instances) ---"
-if (cd "$ROOT" && bash replication_tests.sh) > "$LOG_DIR/replication-tests.log" 2>&1; then
-    REPLICATION_RESULT="PASS"
-else
-    REPLICATION_RESULT="FAIL"
-fi
-REPLICATION_PASSES=$(grep -c "^PASS:" "$LOG_DIR/replication-tests.log")
-REPLICATION_FAILS=$(grep -c "^FAIL:" "$LOG_DIR/replication-tests.log")
-echo "$REPLICATION_RESULT: $REPLICATION_PASSES passed, $REPLICATION_FAILS failed"
-if [ "$REPLICATION_FAILS" -gt 0 ]; then
-    grep "^FAIL:" "$LOG_DIR/replication-tests.log" | sed 's/^/  /'
-fi
-record "Bucket replication tests" "$REPLICATION_RESULT" "$REPLICATION_PASSES passed, $REPLICATION_FAILS failed"
-echo ""
-
-# ── 7. Cluster tests ─────────────────────────────────────────────────────────────
-# Manages its own 4 server processes - no external database, unlike the suites above,
-# metadata is placed through the same erasure-coded engine as regular object data.
-echo "--- Cluster tests (4 real instances) ---"
-if (cd "$ROOT" && bash cluster_tests.sh) > "$LOG_DIR/cluster-tests.log" 2>&1; then
-    CLUSTER_RESULT="PASS"
-else
-    CLUSTER_RESULT="FAIL"
-fi
-CLUSTER_PASSES=$(grep -c "^PASS:" "$LOG_DIR/cluster-tests.log")
-CLUSTER_FAILS=$(grep -c "^FAIL:" "$LOG_DIR/cluster-tests.log")
-echo "$CLUSTER_RESULT: $CLUSTER_PASSES passed, $CLUSTER_FAILS failed"
-if [ "$CLUSTER_FAILS" -gt 0 ]; then
-    grep "^FAIL:" "$LOG_DIR/cluster-tests.log" | sed 's/^/  /'
-fi
-record "Cluster tests" "$CLUSTER_RESULT" "$CLUSTER_PASSES passed, $CLUSTER_FAILS failed"
-echo ""
+# ── Suites that run their own instances ────────────────────────────────────────
+# Bucket replication: a real source + target instance, on ports 8081/8082.
+wants replication && run_standalone_suite "replication" "Bucket replication tests" replication_tests.sh
+# Cluster: 4 instances on 8091+. No external database - metadata is placed through the same
+# erasure-coded engine as regular object data.
+wants cluster && run_standalone_suite "cluster" "Cluster tests" cluster_tests.sh
 
 # ── Scoreboard ─────────────────────────────────────────────────────────────────
 echo "==============================================="
@@ -230,9 +244,9 @@ for i in "${!SUITE_NAMES[@]}"; do
     result="${SUITE_RESULTS[$i]}"
     details="${SUITE_DETAILS[$i]}"
     if [ "$result" == "PASS" ]; then
-        printf " ✅ %-22s %s\n" "$name" "$details"
+        printf " ✅ %-24s %s\n" "$name" "$details"
     else
-        printf " ❌ %-22s %s\n" "$name" "$details"
+        printf " ❌ %-24s %s\n" "$name" "$details"
         OVERALL=1
     fi
 done
